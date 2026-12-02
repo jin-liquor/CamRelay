@@ -161,21 +161,24 @@ python3 /opt/camrelay-control/rotate-keys.py --host 1.2.3.4   # 指定公网地�
 
 **发送端和观看端都要更新**——一次轮换意味着所有客户端都得换 key。
 
-### 5.4 当前凭证（写这份文档时）
+### 5.4 当前凭证在哪查
 
+**不要在这份文档里抄凭证**——它会立刻过期。权威来源只有两个：
+
+```bash
+# 推荐：一条命令打印当前全部凭证 + 可直接粘贴的 ServerKey
+python3 /opt/camrelay-control/rotate-keys.py --show
+
+# 或者直接看明文记录
+sudo cat /opt/camrelay-control/credentials.json
 ```
-服务器        SERVER_IP
-SRT 推流端口  8890 (UDP)   RTSP 8554   HLS 8888   控制 8443
-推流账号      pub / <推流密码>
-观看账号      view / <观看密码>
-SRT 推流口令  <SRT推流口令>
-SRT 拉流口令  <SRT拉流口令>
-```
 
-> 上面这组随时可能被 `rotate-keys.py` 换掉。**权威来源永远是服务器上的
-> `/opt/camrelay-control/credentials.json`**，用 `--show` 查，不要以文档为准。
+`--show` 是只读的，不需要 sudo。它优先读 `credentials.json`（权限 600，
+属主是执行轮换的那个用户），读不到就退回 `systemd` 单元里的明文。
 
----
+> 注意：`systemctl show camrelay-control -p Environment` 普通用户也能看到控制服务的
+> 明文账号密码（systemd 的 Environment= 不是秘密存储）。要更严格就用
+> `EnvironmentFile=` 指向一个 600 的文件，或者只依赖 `credentials.json`。
 
 ## 6. 密钥轮换后的验证（别只信自检）
 
@@ -285,6 +288,8 @@ sudo systemctl start mediamtx && journalctl -u mediamtx -n 30 --no-pager
 
 建议后续（当前未做）：
 - 8443 目前是 **HTTP 明文**。如果控制命令要跨公网传输敏感信息，建议前置 nginx 加 TLS 或改用 frp/ssh 隧道
+- 控制服务的明文账号密码写在 systemd 的 `Environment=` 里，`systemctl show -p Environment`
+  对普通用户可读。想收紧就改成 `EnvironmentFile=/etc/camrelay-control.env`（600, root）
 - HLS(8888) 与 WebRTC(8889) 对公网开放但都要求鉴权，浏览器场景需要 Basic Auth，可考虑关闭
 - 定期 `rotate-keys.py` 轮换；人员变动时务必换
 - `journalctl --vacuum-time=7d` 定期清日志，磁盘只有 14 GB 余量

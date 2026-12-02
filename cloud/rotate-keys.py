@@ -439,6 +439,13 @@ def main() -> int:
                                "srt_pub_pass", "srt_read_pass")}
     CRED_JSON.write_text(json.dumps(rec, indent=2, ensure_ascii=False), encoding="utf-8")
     os.chmod(CRED_JSON, 0o600)
+    # 归给发起 sudo 的那个用户：否则 `--show`（非 root）读不到，会误报"读取失败"
+    uid, gid = os.environ.get("SUDO_UID"), os.environ.get("SUDO_GID")
+    if uid and gid:
+        try:
+            os.chown(CRED_JSON, int(uid), int(gid))
+        except OSError:
+            pass
     info(f"明文记录 {CRED_JSON}（权限 600，这是唯一能反查明文的地方）")
 
     print("\n[4/4] 重启服务并自检")
