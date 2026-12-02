@@ -42,7 +42,7 @@ from typing import Callable, Optional
 
 import numpy as np
 
-from .ffmpeg_util import ffmpeg, ffprobe
+from .ffmpeg_util import _mask, ffmpeg, ffprobe
 
 _ANSI = re.compile(r"\x1b\[[0-9;]*m")
 
@@ -331,7 +331,7 @@ class Player:
             "-f", "rawvideo", "-pix_fmt", "rgb24",
             "-s", f"{self.width}x{self.height}",
             "-"]
-        self.on_log("[player] " + subprocess.list2cmdline(vcmd))
+        self.on_log("[player] " + _mask(subprocess.list2cmdline(vcmd)))
         try:
             # stderr 绝对不能合进 stdout！stdout 是二进制 rawvideo，SRT 库会往
             # stderr 打 "RCV-DROPPED ..." 之类的警告，混进来就把帧边界全冲歪了
@@ -415,7 +415,7 @@ class Player:
             self._stderr_buf.append(line)
             if len(self._stderr_buf) > 60:
                 del self._stderr_buf[:20]
-            self.on_log("[player] " + line)
+            self.on_log("[player] " + _mask(line))
 
     def stop(self) -> None:
         self._stop.set()

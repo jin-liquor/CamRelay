@@ -40,10 +40,15 @@ from pathlib import Path
 from typing import Callable, Optional
 
 from .credentials import ServerCred, camcode_to_path
-from .ffmpeg_util import ffmpeg, ffmpeg_version, ffprobe
+from .ffmpeg_util import _mask, ffmpeg, ffmpeg_version, ffprobe
 
 _ANSI = re.compile(r"\x1b\[[0-9;]*m")
 
+# ffmpeg 因为 -use_wallclock_as_timestamps + -copyts 会刷大量
+# "Non-monotonous DTS ... changing to ..." 警告。这是它自己校正时间戳的
+# 正常行为，出帧不受影响，但会把界面日志刷满，所以计数后丢弃。
+_NOISE = re.compile(r"Non-monotonous DTS|Non-monotonic DTS"
+                    r"|changing to \d+ in stream|Last message repeated")
 
 @dataclass
 class RecordOptions:
@@ -87,6 +92,7 @@ class Recorder:
         self._push_enabled = False
         self._push_url = ""
         self._seen_segments: set[str] = set()
+        self._noise = 0                 # 被吞掉的时间戳警告条数
         self._state = "idle"
 
     # ------------------------------------------------------------------ #
@@ -273,7 +279,10 @@ class Recorder:
 
     def _spawn_once(self) -> None:
         cmd = self.build_cmd()
-        self.on_log("[recorder] " + subprocess.list2cmdline(cmd))
+        shown = _mask(subprocess.list2cmdline(cmd))
+        if len(shown) > 400:
+            shown = shown[:400] + " …"
+        self.on_log("[recorder] " + shown)
         creation = 0
         if os.name == "nt":
             creation = subprocess.CREATE_NO_WINDOW
@@ -304,6 +313,13 @@ class Recorder:
             line = _ANSI.sub("", raw.decode("utf-8", "replace")).rstrip()
             if not line:
                 continue
+            # ffmpeg 因为 -use_wallclock_as_timestamps + -copyts 会刷大量
+            # "Non-monotonic DTS ... changing to ..." 警告——这是它自己校正时间戳的
+            # 正常行为，出帧不受影响，但会把界面日志刷满，所以计数后丢弃。
+            if _NOISE.search(line):
+                self._noise += 1
+                continue
+            line = _mask(line)
             self.on_log(line)
             if "Could not run graph" in line or "I/O error" in line:
                 self.on_log("[recorder] 检测到摄像头不可用")

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import sys
 from pathlib import Path
@@ -122,3 +123,22 @@ def ffmpeg() -> str:
 
 def ffprobe() -> str:
     return find("ffprobe")
+
+
+# --------------------------------------------------------------------------- #
+# 日志打码：命令行里带着 SRT 口令和账号密码，不能直接显示给用户看
+#   passphrase=xxx                     SRT 加密口令
+#   publish:live/xx:pub:password       SRT streamid 里的账号密码
+#   rtsp://view:password@host          URL 内嵌凭证
+_MASK_RULES = (
+    (re.compile(r"(passphrase=)[^&\s\]]+"), r"\1***"),
+    (re.compile(r"(:pub:|:view:)[^\s:\]&]+"), r"\1***"),
+    (re.compile(r"(://[A-Za-z][A-Za-z0-9+.\-]*:)[^@/\s]+@"), r"\1***@"),
+)
+
+
+def _mask(text: str) -> str:
+    """把命令行/日志里的口令与密码替换成 ***。"""
+    for pat, rep in _MASK_RULES:
+        text = pat.sub(rep, text)
+    return text

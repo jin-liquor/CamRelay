@@ -58,17 +58,17 @@ class ControlState:
 class ControlClient:
     """封装 HTTP 调用；所有方法都失败返回 None/False，不抛异常。"""
 
-    def __init__(self, cred: ServerCred, timeout: float = 8.0):
+    def __init__(self, cred: ServerCred, timeout: float = 15.0):
         self.cred = cred
         self.timeout = timeout
         self.base = cred.control_base()      # http://host:8443
 
     # ------------------------------------------------------------------ #
     def _req(self, path: str, *, role: str, data: Optional[dict] = None,
-             timeout: Optional[float] = None) -> Optional[dict]:
+             timeout: Optional[float] = None, retries: int = 3) -> Optional[dict]:
         url = self.base + path
         body = None
-        headers = {"Accept": "application/json"}
+        headers = {"Accept": "application/json", "Connection": "close"}
         if data is not None:
             body = json.dumps(data, ensure_ascii=False).encode("utf-8")
             headers["Content-Type"] = "application/json; charset=utf-8"
@@ -78,13 +78,22 @@ class ControlClient:
         headers["Authorization"] = f"Basic {tok}"
         req = urllib.request.Request(url, data=body, headers=headers,
                                      method="POST" if data is not None else "GET")
-        try:
-            with urllib.request.urlopen(req, timeout=timeout or self.timeout) as r:
-                raw = r.read()
-            return json.loads(raw.decode("utf-8"))
-        except (urllib.error.HTTPError, urllib.error.URLError, OSError,
-                json.JSONDecodeError):
-            return None
+        # 偶尔会有 SYN 丢失导致首个连接干等十几秒才建起来。
+        # 这里对「连不上」重试，对 HTTP 4xx/5xx 这种明确答复不重试。
+        for attempt in range(retries + 1):
+            try:
+                with urllib.request.urlopen(req, timeout=timeout or self.timeout) as r:
+                    raw = r.read()
+                return json.loads(raw.decode("utf-8"))
+            except urllib.error.HTTPError:
+                return None                     # 云端明确拒绝（401/403/404…）
+            except (urllib.error.URLError, OSError):
+                if attempt >= retries:
+                    return None
+                time.sleep(0.5 * (attempt + 1))
+            except json.JSONDecodeError:
+                return None
+        return None
 
     # --- 观看端 -------------------------------------------------------- #
     def trigger(self, camcode: str, duration_min: int = 30,
@@ -101,7 +110,7 @@ class ControlClient:
     def poll(self, camcode: str, wait: float = 20.0) -> Optional[dict]:
         # 长轮询要留出比 wait 更长的超时，否则云端还没回就先断
         return self._req(f"/api/v1/poll?camcode={camcode}&wait={wait:.0f}",
-                         role="pub", timeout=wait + 8.0)
+                         role="pub", timeout=wait + 12.0, retries=0)
 
     def ack(self, camcode: str, stage: str, detail: str = "",
             cmd_id: str = "") -> Optional[dict]:
@@ -129,7 +138,7 @@ class ControlClient:
 
     def reachable(self) -> bool:
         """云端 8443 是否可达（安全组没放行时会 False）。"""
-        r = self._req("/healthz", role="view", timeout=4.0)
+        r = self._req("/healthz", role="view", timeout=6.0)
         return bool(r and r.get("ok"))
 
 
@@ -148,6 +157,8 @@ class TriggerWatcher:
         self.on_command = on_command
         self.on_error = on_error or (lambda s: None)
         self.interval_s = interval_s
+        # 身份指纹：CamCode 没变但更换了 ServerKey（同 host 不同账号）时必须重建
+        self.identity = (cred.host, cred.ctrl_port, cred.pub_user, cred.pub_pw)
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self._client = ControlClient(cred, timeout=8.0)
@@ -161,11 +172,22 @@ class TriggerWatcher:
                                         name="TriggerWatcher")
         self._thread.start()
 
-    def stop(self) -> None:
+    def stop(self, timeout: float = 40.0) -> None:
+        """停止轮询。
+
+        长轮询可能正卡在云端 wait=20 的等待里，join 必须等得比它长；
+        若强行把还活着的线程丢下，它会继续 poll 同一条 camcode，
+        把下一条命令"抢走"，表现为点开播没反应。
+        """
         self._stop.set()
-        if self._thread:
-            self._thread.join(timeout=3)
-            self._thread = None
+        th = self._thread
+        if th:
+            th.join(timeout=timeout)
+            if th.is_alive():
+                # 极端情况（DNS/网络卡死）：保留引用，等它自己退出
+                self.on_error("停止轮询超时，旧连接将在后台自行结束")
+            else:
+                self._thread = None
 
     def _loop(self) -> None:
         while not self._stop.is_set():

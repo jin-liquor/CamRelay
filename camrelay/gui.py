@@ -677,7 +677,8 @@ class SendPage(QWidget):
             self.lb_remote.setStyleSheet("color:#d9a441")
             return
         if self._watcher and self._watcher.camcode == cam \
-                and self._watcher.cred.host == cred.host:
+                and self._watcher.identity == (cred.host, cred.ctrl_port,
+                                               cred.pub_user, cred.pub_pw):
             return                                  # 已经在听同一条
         self.stop_remote_watch("")
         self._watcher = TriggerWatcher(
