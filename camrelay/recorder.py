@@ -1,0 +1,369 @@
+"""发送端：本地分段录制 + 加密推流（单一 ffmpeg 进程，两路编码）。
+
+关键实测依据
+-----------
+* 走 ``-vcodec mjpeg`` 采集（720p YUV 只有 10fps，MJPEG 才有 30fps）。
+* 分段必须用 **TS**：MP4 崩溃后 moov 丢失整段报废，TS 强杀后仍可播。
+* ``tee`` 里给每个 slave 加 ``onfail=ignore``：断网时本地录制不受影响。
+* tee 里 Windows 路径的盘符冒号要转义成 ``E\\:``。
+* ``segment_atclocktime=1`` + ``segment_time=3600``：每小时整点切一段。
+
+两个致命的 tee 陷阱（都实测复现过）
+----------------------------------
+1. **推流 tee 不能只有 SRT 一个 slave。** 端点不可达时 tee 报
+   ``All tee outputs failed`` 然后整个 ffmpeg 进程退出（exit=-5），本地录制
+   跟着断。必须再挂一个 ``[f=null:onfail=ignore]-`` 兜底，日志才只是
+   ``Slave muxer #0 failed: I/O error, continuing with 1/2 slaves``，进程存活。
+   本地 tee 同理，也挂一个 null 兜底。
+2. **不能用两个独立的 ``-f`` 输出。** 各编各的时推流端点一挂就
+   ``Error sending frames to consumers: I/O error`` 整进程崩（实测）。
+
+流分离（本地 vs 上传）的依据
+---------------------------
+实测（``_bench_quality.py``，真实 720p 素材 60 秒）：
+* 本地 crf23 g60 录制：PSNR 48.9，约 1018 kbps —— 画质优先，硬盘便宜。
+* 上传 900k + ``ref=1:bframes=0:keyint=30``：PSNR 44.7，410 MB/h。
+  比本地码率低约 40%（流量省 40%）；且 ref=1 / 无 B 帧 / 1 秒一个 IDR，
+  丢一个包最多花屏 1 秒就恢复（原来 g=60 要等 2 秒，长参考链让绿块更久）。
+* CPU（12 核，720p30 20 秒）：单编码 crf26 峰值 281%，双编码 crf23+900k
+  峰值 234% —— 分离两路**没有** CPU 代价，第二路用 ultrafast/ref1 很便宜。
+"""
+from __future__ import annotations
+
+import os
+import re
+import subprocess
+import threading
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Callable, Optional
+
+from .credentials import ServerCred, camcode_to_path
+from .ffmpeg_util import ffmpeg, ffmpeg_version, ffprobe
+
+_ANSI = re.compile(r"\x1b\[[0-9;]*m")
+
+
+@dataclass
+class RecordOptions:
+    device_video: str = "1080P USB Camera"
+    device_audio: str = "麦克风 (1080P USB Camera-Audio)"
+    width: int = 1280
+    height: int = 720
+    fps: int = 30
+    # ---- 本地录制：画质优先（硬盘便宜）。crf23 PSNR 48.9，实测约 1018 kbps。
+    crf: int = 23
+    preset: str = "veryfast"
+    segment_seconds: int = 3600
+    out_dir: str = ""
+    has_audio: bool = True
+    # ---- 上传：码率优先（流量贵）。900k 实测 PSNR 44.7，410 MB/h。
+    push_bitrate_k: int = 900
+    # 1 秒一个 IDR + ref=1 + 无 B 帧 → 丢包最多花屏 1 秒
+    upload_keyint: int = 30
+    push_audio_k: int = 64
+
+
+class Recorder:
+    """管理一个长期的 ffmpeg 录制/推流进程，带自动重连与分段后处理。"""
+
+    def __init__(self, opts: RecordOptions,
+                 on_log: Optional[Callable[[str], None]] = None,
+                 on_segment: Optional[Callable[[Path], None]] = None,
+                 on_state: Optional[Callable[[str, str], None]] = None):
+        self.opts = opts
+        self.on_log = on_log or (lambda s: None)
+        self.on_segment = on_segment or (lambda p: None)
+        self.on_state = on_state or (lambda st, msg: None)
+
+        self._proc: Optional[subprocess.Popen] = None
+        self._thread: Optional[threading.Thread] = None
+        self._stop = threading.Event()
+        self._lock = threading.Lock()
+        self._backoff = 1.0
+        self._cred: Optional[ServerCred] = None
+        self._camcode = ""
+        self._push_enabled = False
+        self._push_url = ""
+        self._seen_segments: set[str] = set()
+        self._state = "idle"
+
+    # ------------------------------------------------------------------ #
+    @property
+    def state(self) -> str:
+        return self._state
+
+    def _set_state(self, st: str, msg: str = "") -> None:
+        self._state = st
+        self.on_state(st, msg)
+
+    # ------------------------------------------------------------------ #
+    # ------------------------------------------------------------------ #
+    @staticmethod
+    def _queue_opt() -> list[str]:
+        """``-thread_queue_size`` 只在 FFmpeg 8 及更早版本可用。
+
+        FFmpeg 9 把它从输入选项改成了 muxer 选项，写在 ``-i`` 前面会直接
+            Option thread_queue_size ... cannot be applied to input url ...
+            Error opening input files: Invalid argument
+        9 的 dshow 采集队列本身够用（实测 30fps 稳定出段），所以直接不加。
+        """
+        major, _minor = ffmpeg_version()
+        if major and major >= 9:
+            return []
+        return ["-thread_queue_size", "1024"]
+
+    def build_cmd(self) -> list[str]:
+        o = self.opts
+        out_dir = Path(o.out_dir)
+        out_dir.mkdir(parents=True, exist_ok=True)
+
+        cmd = [ffmpeg(), "-hide_banner", "-loglevel", "info",
+               "-stats_period", "2"]
+
+        # --- 输入：视频（MJPEG，必须用 -vcodec 而非 -pixel_format） -------- #
+        #
+        # -use_wallclock_as_timestamps 1 是「画面一顿一顿」的关键修复，原因如下：
+        # dshow 采集过来的包本身没有可靠时间戳。同时打开麦克风时，ffmpeg 拿不到
+        # 可信的 dts 就会先把帧攒在内部队列里，等到攒够一批再统一发出。实测现象是
+        # 平均每 16 帧成簇到达、中间夹 200-500ms 空档（std 92ms），观看端看着就是
+        # 卡顿，但帧率统计仍是 33fps，所以只看 fps 完全看不出问题。
+        # 让每帧按真实到达时刻打时间戳后，成簇降到 1.4 帧、空档归零、std 降到 20ms。
+        # 两路输入都必须加，只加一路无效（实测）。配合输出端的 -copyts 生效。
+        cmd += ["-use_wallclock_as_timestamps", "1"]
+        cmd += self._queue_opt()
+        cmd += ["-f", "dshow",
+                "-video_size", f"{o.width}x{o.height}",
+                "-framerate", str(o.fps),
+                "-vcodec", "mjpeg",
+                "-i", f"video={o.device_video}"]
+
+        # --- 输入：音频 --------------------------------------------------- #
+        if o.has_audio:
+            cmd += ["-use_wallclock_as_timestamps", "1"]
+            cmd += self._queue_opt()
+            cmd += ["-f", "dshow", "-i", f"audio={o.device_audio}"]
+
+        # --- 映射 --------------------------------------------------------- #
+        cmd += ["-map", "0:v"]
+        if o.has_audio:
+            cmd += ["-map", "1:a"]
+
+        # -copyts 沿用上面的 wallclock 时间戳；不保留的话 ffmpeg 会重新推 dts，
+        # 又退回到成簇发送（实测每簇涨到 50 帧、13 次 >150ms 停顿）。
+        # -max_interleave_delta 0 让音视频不做缓冲对齐，进一步压平突发。
+        cmd += ["-copyts", "-max_interleave_delta", "0", "-fps_mode", "passthrough"]
+
+        # ============ 输出 1：本地 TS 分段（高质量，画质优先） ============ #
+        cmd += [
+            "-c:v", "libx264",
+            "-preset", o.preset,
+            "-tune", "zerolatency",
+            "-crf", str(o.crf),
+            "-maxrate", "2500k", "-bufsize", "5000k",
+            "-g", str(o.fps * 2),
+            "-pix_fmt", "yuv420p",
+        ]
+        if o.has_audio:
+            cmd += ["-c:a", "aac", "-b:a", "128k", "-ar", "44100", "-ac", "2"]
+
+        # tee 的 slave 参数里，路径必须用**正斜杠**且只转义盘符冒号：E:/x -> E\:/x。
+        # 用反斜杠（E\:\\workspace\\...）会被 ffmpeg 的反斜杠转义吃掉，变成
+        # 'E:workspaceCamRelay_t2cam_...ts' 这种畸形路径（实测踩过）。
+        seg_tpl = (out_dir / "cam_%Y%m%d_%H%M%S.ts").as_posix().replace(":", r"\:", 1)
+        seg_slave = (
+            f"[f=segment:segment_time={o.segment_seconds}"
+            f":segment_atclocktime=1:reset_timestamps=1"
+            f":segment_format=mpegts:strftime=1:onfail=ignore]{seg_tpl}"
+        )
+        # null 兜底：磁盘写失败时 tee 仍有存活 slave，避免整进程退出
+        cmd += ["-f", "tee", seg_slave + "|[f=null:onfail=ignore]-"]
+
+        # ====== 输出 2：上传流（低码率 + 1 秒 IDR，省流量、丢包快恢复） ====== #
+        if self._push_enabled and self._push_url:
+            kb = o.push_bitrate_k
+            cmd += ["-map", "0:v",
+                    "-c:v", "libx264",
+                    "-preset", "ultrafast",          # 上传路编码便宜
+                    "-tune", "zerolatency",
+                    "-b:v", f"{kb}k",
+                    "-maxrate", f"{kb}k",
+                    "-bufsize", f"{kb * 4 // 3}k",
+                    "-g", str(o.upload_keyint),
+                    # ref=1 无 B 帧：参考链不跨 GOP，丢包后 1 秒 IDR 即可恢复
+                    "-x264-params",
+                    (f"ref=1:bframes=0:scenecut=0:keyint={o.upload_keyint}"
+                     f":min-keyint={o.upload_keyint}"),
+                    "-pix_fmt", "yuv420p"]
+            if o.has_audio:
+                cmd += ["-map", "1:a", "-c:a", "aac",
+                        "-b:a", f"{o.push_audio_k}k",
+                        "-ar", "44100", "-ac", "2"]
+            # tee 用 ':' 分隔 slave 参数，而 SRT URL 的 streamid 里也全是 ':'。
+            # 不转义的话 tee 会把 URL 从第一个 ':' 处截断，报
+            # "Slave muxer #1 failed: I/O error"（实测踩过）。
+            push_slave = (
+                f"[f=mpegts:onfail=ignore]{self._push_url.replace(':', r'\:')}"
+                f"|[f=null:onfail=ignore]-"
+            )
+            cmd += ["-f", "tee", push_slave]
+
+        return cmd
+
+    # ------------------------------------------------------------------ #
+    def start(self, cred: ServerCred | None, camcode: str, push: bool = True) -> None:
+        """启动录制（可选同时推流）。"""
+        self._cred = cred
+        self._camcode = camcode
+        self._push_enabled = bool(push and cred and camcode)
+        self._push_url = (
+            cred.srt_publish_url(camcode) if self._push_enabled else ""
+        )
+        self._stop.clear()
+        self._backoff = 1.0
+        self._thread = threading.Thread(target=self._run_loop, daemon=True,
+                                       name="RecorderLoop")
+        self._thread.start()
+
+    def stop(self, timeout: float = 8.0) -> None:
+        self._stop.set()
+        with self._lock:
+            proc = self._proc
+        if proc and proc.poll() is None:
+            try:
+                # 先礼后兵：q 让 ffmpeg 正常收尾写 footer
+                proc.stdin and proc.stdin.write(b"q")
+                proc.stdin and proc.stdin.flush()
+            except Exception:
+                pass
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                # kill 之后必须再 wait 一次把僵尸收掉，否则句柄还挂着，
+                # Windows 上摄像头会被这个"已死但未回收"的进程继续占着，
+                # 表现为下次启动一直 Could not run graph。
+                try:
+                    proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    pass
+        if self._thread:
+            self._thread.join(timeout=timeout)
+        self._set_state("stopped", "已停止")
+
+    def _run_loop(self) -> None:
+        """守护循环：进程退出 → 指数退避重启。"""
+        while not self._stop.is_set():
+            try:
+                self._spawn_once()
+            except FileNotFoundError as exc:
+                self._set_state("error", str(exc))
+                return
+            if self._stop.is_set():
+                break
+            # 正常退出（例如设备被抢占后 ffmpeg 立即退出）
+            wait = self._backoff
+            self._set_state("reconnecting",
+                            f"{wait:.0f}s 后重连（摄像头可能被占用）")
+            self.on_log(f"[recorder] 进程退出，{wait:.0f}s 后重启")
+            if self._stop.wait(wait):
+                break
+            self._backoff = min(self._backoff * 2, 30.0)
+
+    def _spawn_once(self) -> None:
+        cmd = self.build_cmd()
+        self.on_log("[recorder] " + subprocess.list2cmdline(cmd))
+        creation = 0
+        if os.name == "nt":
+            creation = subprocess.CREATE_NO_WINDOW
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                creationflags=creation,
+                bufsize=0,
+            )
+        except OSError as exc:
+            self._set_state("error", f"启动 ffmpeg 失败：{exc}")
+            raise
+        with self._lock:
+            self._proc = proc
+
+        started = time.time()
+        tag = "（含推流）" if self._push_enabled else ""
+        self._set_state("recording", "录制中" + tag)
+
+        # 读输出：解析成功标志 / 错误
+        assert proc.stdout is not None
+        for raw in iter(proc.stdout.readline, b""):
+            if self._stop.is_set():
+                break
+            line = _ANSI.sub("", raw.decode("utf-8", "replace")).rstrip()
+            if not line:
+                continue
+            self.on_log(line)
+            if "Could not run graph" in line or "I/O error" in line:
+                self.on_log("[recorder] 检测到摄像头不可用")
+            if "frame=" in line and "time=" in line:
+                # 正常出帧 → 重置退避
+                self._backoff = 1.0
+                if time.time() - started > 10:
+                    self._set_state("recording", "录制中" + tag)
+        proc.wait()
+        # 记录新增分段
+        self._scan_new_segments()
+
+    def _scan_new_segments(self) -> None:
+        d = Path(self.opts.out_dir)
+        if not d.is_dir():
+            return
+        for p in sorted(d.glob("cam_*.ts")):
+            if p.name not in self._seen_segments:
+                self._seen_segments.add(p.name)
+                self.on_segment(p)
+
+
+# --------------------------------------------------------------------------- #
+# 分段后处理：TS -> MP4 无损重封装
+# --------------------------------------------------------------------------- #
+def remux_to_mp4(ts_path: Path, delete_source: bool = False) -> Optional[Path]:
+    """把已关闭的 TS 分段重封装成 MP4（faststart），失败返回 None。"""
+    ts_path = Path(ts_path)
+    if not ts_path.is_file() or ts_path.stat().st_size < 1024:
+        return None
+    mp4 = ts_path.with_suffix(".mp4")
+    if mp4.exists() and mp4.stat().st_size > 0:
+        return mp4
+    creation = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+    cmd = [ffmpeg(), "-hide_banner", "-loglevel", "error", "-y",
+           "-i", str(ts_path), "-c", "copy", "-movflags", "+faststart",
+           str(mp4)]
+    try:
+        r = subprocess.run(cmd, capture_output=True, timeout=120,
+                           creationflags=creation)
+    except (subprocess.TimeoutExpired, OSError):
+        return None
+    if r.returncode != 0 or not mp4.is_file() or mp4.stat().st_size == 0:
+        return None
+    if delete_source:
+        try:
+            ts_path.unlink()
+        except OSError:
+            pass
+    return mp4
+
+
+def probe_duration(path: Path) -> float:
+    """用 ffprobe 读时长（秒），失败返回 0。"""
+    creation = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+    cmd = [ffprobe(), "-v", "error", "-show_entries", "format=duration",
+           "-of", "default=nw=1:nk=1", str(path)]
+    try:
+        r = subprocess.run(cmd, capture_output=True, timeout=30,
+                           creationflags=creation)
+        return float(r.stdout.decode().strip() or 0)
+    except Exception:
+        return 0.0

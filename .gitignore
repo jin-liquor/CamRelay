@@ -1,0 +1,52 @@
+# 构建产物
+build/
+dist/
+*.spec.bak
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# 打包用的 ffmpeg 二进制（体积太大，单独分发）
+ffmpeg-bin/
+bin/ffmpeg.exe
+bin/ffprobe.exe
+
+# 运行时产物
+logs/
+*.log
+crash.log
+recordings/
+_live/
+_sched/
+_auto/
+_hb/
+_cmdt/
+_pkgtest/
+_pkgrec/
+_bench/
+
+# 本地临时诊断脚本（开发期用，不入库）
+/_bench*.py
+/_dbg*.py
+/_diag*.py
+/_test_*.py
+/_pkg*.py
+/_patch_*.py
+/_run_*.py
+/_scan_raw.txt
+*.raw
+
+# 敏感信息
+config.dat
+credentials.json
+*.key
+*.pem
+state.json
+
+# 编辑器 / 系统
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini
+.DS_Store

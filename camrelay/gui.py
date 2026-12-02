@@ -1,0 +1,1394 @@
+"""CamRelay 主窗口：发送端（录制+推流） / 接收端（观看+回放）双模式。"""
+from __future__ import annotations
+
+import os
+import shutil
+import threading
+import time
+from pathlib import Path
+
+import numpy as np
+from PyQt5.QtCore import (Qt, QTimer, QThread, pyqtSignal, QDateTime, QSize)
+from PyQt5.QtGui import QFont, QIcon, QColor, QPalette
+from PyQt5.QtWidgets import (
+    QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QGridLayout,
+    QLabel, QLineEdit, QPushButton, QTabWidget, QTextEdit, QFileDialog,
+    QMessageBox, QGroupBox, QComboBox, QSpinBox, QCheckBox, QSplitter,
+    QListWidget, QListWidgetItem, QFrame, QStatusBar, QDialog, QDialogButtonBox,
+    QFormLayout, QProgressBar,
+)
+
+from . import APP_NAME, __version__
+from .credentials import (
+    AppConfig, ServerCred, load_config, save_config,
+    decode_server_key, encode_server_key, new_camcode,
+    is_valid_camcode, normalize_camcode, camcode_to_path, config_dir,
+)
+from .recorder import Recorder, RecordOptions, probe_duration
+from .player import Player, PlayerStats, build_stream_url
+from .storage import Storage
+from .video_widget import VideoWidget
+from .scheduler import Scheduler, load_schedule, save_schedule, ScheduleConfig
+from .schedule_ui import SchedulePage
+from .control import ControlClient, TriggerWatcher, ControlState
+
+
+# --------------------------------------------------------------------------- #
+# 后台线程：把阻塞调用搬离 UI 线程
+# --------------------------------------------------------------------------- #
+class TaskThread(QThread):
+    """跑一个函数，结果通过信号回主线程。"""
+
+    done = pyqtSignal(object)
+    failed = pyqtSignal(str)
+
+    def __init__(self, fn, *args, **kwargs):
+        super().__init__()
+        self._fn, self._args, self._kwargs = fn, args, kwargs
+
+    def run(self):
+        try:
+            self.done.emit(self._fn(*self._args, **self._kwargs))
+        except Exception as exc:  # noqa: BLE001
+            self.failed.emit(f"{type(exc).__name__}: {exc}")
+
+
+# --------------------------------------------------------------------------- #
+# 连接设置对话框
+# --------------------------------------------------------------------------- #
+class ServerKeyDialog(QDialog):
+    """粘贴 / 生成 ServerKey。"""
+
+    def __init__(self, parent=None, cred: ServerCred | None = None):
+        super().__init__(parent)
+        self.setWindowTitle("服务器密钥")
+        self.setMinimumWidth(620)
+        self._cred = cred
+        lay = QVBoxLayout(self)
+
+        tip = QLabel(
+            "ServerKey 是一串自带服务器地址和加密口令的凭证，粘贴一次即可。\n"
+            "发送端用它推流，接收端用它拉流 —— 两边填同一串。"
+        )
+        tip.setWordWrap(True)
+        lay.addWidget(tip)
+
+        self.edit = QTextEdit()
+        self.edit.setFixedHeight(90)
+        self.edit.setPlaceholderText("CR1-XXXXXXXX-XXXXXXXX-…")
+        f = QFont("Consolas", 9)
+        self.edit.setFont(f)
+        lay.addWidget(self.edit)
+
+        self.info = QLabel("")
+        self.info.setWordWrap(True)
+        lay.addWidget(self.info)
+
+        row = QHBoxLayout()
+        btn_check = QPushButton("校验并解析")
+        btn_check.clicked.connect(self._check)
+        row.addWidget(btn_check)
+        row.addStretch(1)
+        bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        bb.accepted.connect(self.accept)
+        bb.rejected.connect(self.reject)
+        row.addWidget(bb)
+        lay.addLayout(row)
+
+        if cred:
+            self.edit.setPlainText(encode_server_key(cred))
+            self._check()
+
+    def _check(self) -> None:
+        text = self.edit.toPlainText().strip()
+        try:
+            c = decode_server_key(text)
+        except ValueError as exc:
+            self.info.setText(f"❌ {exc}")
+            self.info.setStyleSheet("color:#d9534f")
+            return
+        self._cred = c
+        enc = "已开启" if c.srt_pub_pass else "未开启"
+        self.info.setText(
+            f"✅ 服务器 {c.host}:{c.srt_port}（SRT） / {c.rtsp_port}（RTSP）\n"
+            f"   加密：{enc}"
+            + (f"　备注：{c.name}" if c.name else "")
+        )
+        self.info.setStyleSheet("color:#3c9d5c")
+
+    def value(self) -> str:
+        return self.edit.toPlainText().strip()
+
+
+# --------------------------------------------------------------------------- #
+# 发送端页
+# --------------------------------------------------------------------------- #
+class SendPage(QWidget):
+    log_signal = pyqtSignal(str)
+    # Recorder 的回调发生在后台线程（没有 Qt 事件循环），
+    # 用 QTimer.singleShot 排队是永远不会触发的 —— 必须走信号跨线程投递。
+    state_signal = pyqtSignal(str, str)
+    remote_status = pyqtSignal(str)
+    remote_command = pyqtSignal(object)
+
+    def __init__(self, app: "MainWindow"):
+        super().__init__()
+        self.app = app
+        self.recorder: Recorder | None = None
+        self.storage: Storage | None = None
+        self._pending_segments: list[Path] = []
+        self._started_at: float = 0
+        # 手动启动时置 True —— 定时器不会把它自动停掉，尊重用户意图
+        self._manual: bool = False
+        # 远程唤醒状态
+        self._watcher: TriggerWatcher | None = None
+        self._remote_session: bool = False
+        self._remote_deadline: float = 0.0
+        self._remote_timer: QTimer | None = None
+        # 心跳：云端靠时间戳判断发送端是否还活着，不刷新就会被判失联
+        self._hb_timer: QTimer | None = None
+        self._build()
+        self.log_signal.connect(self._append_log)
+        self.state_signal.connect(self._apply_state)
+        self.remote_status.connect(self._apply_remote_status)
+        self.remote_command.connect(self._apply_remote_command)
+
+        self._reap = QTimer(self)
+        self._reap.timeout.connect(self._reap_segments)
+        self._reap.start(8000)
+
+    # ------------------------------------------------------------------ #
+    def _build(self) -> None:
+        lay = QVBoxLayout(self)
+
+        # --- 摄像头选择 ---
+        g_cam = QGroupBox("视频源")
+        gl = QGridLayout(g_cam)
+        gl.addWidget(QLabel("摄像头："), 0, 0)
+        self.cb_video = QComboBox()
+        self.cb_video.setEditable(True)
+        gl.addWidget(self.cb_video, 0, 1, 1, 3)
+        gl.addWidget(QLabel("麦克风："), 1, 0)
+        self.cb_audio = QComboBox()
+        self.cb_audio.setEditable(True)
+        gl.addWidget(self.cb_audio, 1, 1, 1, 3)
+        btn_scan = QPushButton("刷新设备")
+        btn_scan.clicked.connect(self.scan_devices)
+        gl.addWidget(btn_scan, 0, 4)
+        self.chk_audio = QCheckBox("录制声音")
+        self.chk_audio.setChecked(True)
+        gl.addWidget(self.chk_audio, 1, 4)
+        lay.addWidget(g_cam)
+
+        # --- 录制参数 ---
+        g_rec = QGroupBox("录制")
+        rl = QGridLayout(g_rec)
+        rl.addWidget(QLabel("分辨率："), 0, 0)
+        self.cb_res = QComboBox()
+        self.cb_res.addItems(["640x480", "1280x720", "1920x1080"])
+        self.cb_res.setCurrentText("1280x720")
+        rl.addWidget(self.cb_res, 0, 1)
+
+        rl.addWidget(QLabel("帧率："), 0, 2)
+        self.cb_fps = QComboBox()
+        self.cb_fps.addItems(["15", "25", "30"])
+        self.cb_fps.setCurrentText("30")
+        rl.addWidget(self.cb_fps, 0, 3)
+
+        rl.addWidget(QLabel("画质 (CRF)："), 1, 0)
+        self.sp_crf = QSpinBox()
+        self.sp_crf.setRange(18, 34)
+        self.sp_crf.setValue(23)
+        self.sp_crf.setToolTip(
+            "只影响本地录像体积与画质，不影响云端流量（流量由「上传码率」决定）。\n"
+            "23 约 300-500 MB/小时（720p 实景），画质接近原始；26 约 220-380 MB/小时。")
+        rl.addWidget(self.sp_crf, 1, 1)
+
+        rl.addWidget(QLabel("分段时长："), 1, 2)
+        self.sp_seg = QSpinBox()
+        self.sp_seg.setRange(1, 360)
+        self.sp_seg.setValue(60)
+        self.sp_seg.setSuffix(" 分钟")
+        rl.addWidget(self.sp_seg, 1, 3)
+
+        rl.addWidget(QLabel("保存目录："), 2, 0)
+        self.ed_dir = QLineEdit()
+        rl.addWidget(self.ed_dir, 2, 1, 1, 2)
+        btn_dir = QPushButton("选择…")
+        btn_dir.clicked.connect(self._pick_dir)
+        rl.addWidget(btn_dir, 2, 3)
+        lay.addWidget(g_rec)
+
+        # --- 推流 ---
+        g_push = QGroupBox("推流（加密 SRT）")
+        pl = QGridLayout(g_push)
+        self.chk_push = QCheckBox("录制同时推流到云端")
+        self.chk_push.setChecked(True)
+        pl.addWidget(self.chk_push, 0, 0, 1, 4)
+
+        # 上传码率 = 云端流量的唯一决定因素。MediaMTX 只转发不转码，所以推流
+        # 码率是多少，云端就往观看端发多少。这里显式给档位，避免用户为了好看
+        # 把码率拉高，月底被流量账单打中。
+        pl.addWidget(QLabel("上传码率："), 1, 0)
+        self.cb_bitrate = QComboBox()
+        self.cb_bitrate.addItems([
+            "600 kbps（省流量，≈290 MB/时）",
+            "800 kbps（均衡，≈380 MB/时）",
+            "900 kbps（推荐，≈420 MB/时）",
+            "1200 kbps（清晰优先，≈555 MB/时）",
+            "1500 kbps（高码率，≈685 MB/时）",
+        ])
+        self.cb_bitrate.setCurrentIndex(2)
+        self.cb_bitrate.setToolTip(
+            "这就是云端给观看端下发的码率（MediaMTX 只转发不转码）。\n"
+            "按「1 人观看」估算每小时流量：900k ≈ 395 MB/时，\n"
+            "一天连续 8 小时 ≈ 3.2 GB，30 天 ≈ 95 GB。\n"
+            "两个人同时看就是两倍。")
+        pl.addWidget(self.cb_bitrate, 1, 1, 1, 2)
+
+        self.lb_traffic = QLabel("")
+        self.lb_traffic.setStyleSheet("color:#8ab4c8")
+        pl.addWidget(self.lb_traffic, 1, 3)
+
+        pl.addWidget(QLabel("本机 CAM 编码："), 2, 0)
+        self.ed_cam = QLineEdit()
+        self.ed_cam.setPlaceholderText("如 K7M2-9QXA")
+        self.ed_cam.setFont(QFont("Consolas", 10))
+        pl.addWidget(self.ed_cam, 2, 1)
+        btn_gen = QPushButton("随机生成")
+        btn_gen.clicked.connect(self._gen_cam)
+        pl.addWidget(btn_gen, 2, 2)
+        btn_copy = QPushButton("复制")
+        btn_copy.clicked.connect(self._copy_cam)
+        pl.addWidget(btn_copy, 2, 3)
+        lay.addWidget(g_push)
+        # 改 CamCode 要让监听跟着换目标
+        self.ed_cam.editingFinished.connect(self._on_cam_edited)
+        self.cb_bitrate.currentIndexChanged.connect(self._update_traffic_label)
+
+        # --- 控制按钮 + 状态 ---
+        ctrl = QHBoxLayout()
+        self.btn_start = QPushButton("▶ 开始录制")
+        self.btn_start.setMinimumHeight(38)
+        self.btn_start.clicked.connect(lambda: self.start(auto=False))
+        self.btn_stop = QPushButton("■ 停止")
+        self.btn_stop.setMinimumHeight(38)
+        self.btn_stop.setEnabled(False)
+        self.btn_stop.clicked.connect(self.stop)
+        ctrl.addWidget(self.btn_start)
+        ctrl.addWidget(self.btn_stop)
+        self.lb_state = QLabel("空闲")
+        self.lb_state.setStyleSheet("font-weight:bold")
+        ctrl.addWidget(self.lb_state)
+        ctrl.addStretch(1)
+        lay.addLayout(ctrl)
+
+        auto_row = QHBoxLayout()
+        self.chk_follow = QCheckBox("按「定时规则」自动开始 / 停止")
+        self.chk_follow.setChecked(True)
+        self.chk_follow.setToolTip(
+            "勾选后，命中的定时规则会自动开启录制（并按规则决定是否推流）；"
+            "时段结束后自动停止。手动点击开始/停止优先。")
+        auto_row.addWidget(self.chk_follow)
+        self.lb_rule = QLabel("")
+        self.lb_rule.setStyleSheet("color:#9aa3b0")
+        auto_row.addWidget(self.lb_rule, 1)
+        lay.addLayout(auto_row)
+
+        # --- 远程唤醒 ---
+        g_remote = QGroupBox("远程唤醒（观看端可主动叫起这台摄像头）")
+        rml = QGridLayout(g_remote)
+        self.chk_remote = QCheckBox("允许观看端远程触发直播")
+        self.chk_remote.setChecked(True)
+        self.chk_remote.setToolTip(
+            "开启后本机常驻轮询云端控制服务；别人在接收端输入你的 CamCode\n"
+            "并点「请求直播」，这台机器就自动开始录制+推流。\n"
+            "摄像头平时不用开着，也不用常驻录制。")
+        rml.addWidget(self.chk_remote, 0, 0, 1, 3)
+
+        rml.addWidget(QLabel("单场直播上限："), 1, 0)
+        self.sp_live_limit = QSpinBox()
+        self.sp_live_limit.setRange(1, 180)
+        self.sp_live_limit.setValue(30)
+        self.sp_live_limit.setSuffix(" 分钟")
+        self.sp_live_limit.setToolTip(
+            "被远程触发时自动停止的时间上限，到点自动结束并保留录像。\n"
+            "本地手动开始不受此限制。")
+        rml.addWidget(self.sp_live_limit, 1, 1)
+        self.chk_live_limit = QCheckBox("到时自动停止")
+        self.chk_live_limit.setChecked(True)
+        rml.addWidget(self.chk_live_limit, 1, 2)
+
+        self.lb_remote = QLabel("远程唤醒：未启动")
+        self.lb_remote.setStyleSheet("color:#9aa3b0")
+        rml.addWidget(self.lb_remote, 2, 0, 1, 4)
+        lay.addWidget(g_remote)
+        # 勾选状态一变就立即生效，不用重启软件
+        self.chk_remote.toggled.connect(self._on_remote_toggled)
+
+        disk_row = QHBoxLayout()
+        self.lb_disk = QLabel("磁盘：—")
+        self.lb_disk.setFont(QFont("Consolas", 9))
+        self.lb_disk.setStyleSheet("color:#9aa3b0")
+        disk_row.addWidget(self.lb_disk)
+        self.lb_usage = QLabel("")
+        self.lb_usage.setFont(QFont("Consolas", 9))
+        self.lb_usage.setStyleSheet("color:#9aa3b0")
+        disk_row.addWidget(self.lb_usage, 1)
+        lay.addLayout(disk_row)
+
+        # --- 日志 ---
+        self.log = QTextEdit()
+        self.log.setReadOnly(True)
+        self.log.setFont(QFont("Consolas", 8))
+        self.log.setMaximumHeight(180)
+        # 只保留最近 800 行：断流重连会刷日志，不设上限会把界面拖卡
+        self.log.document().setMaximumBlockCount(800)
+        lay.addWidget(self.log)
+
+        # 磁盘/用量显示刷新（不在录制时也更新）
+        self._disk_timer = QTimer(self)
+        self._disk_timer.timeout.connect(self._update_disk)
+        self._disk_timer.start(10000)
+
+    # ------------------------------------------------------------------ #
+    def _pick_dir(self) -> None:
+        d = QFileDialog.getExistingDirectory(self, "选择录制保存目录",
+                                             self.ed_dir.text() or str(Path.home()))
+        if d:
+            self.ed_dir.setText(d)
+            self._update_disk()
+
+    def _update_disk(self) -> None:
+        d = self.ed_dir.text().strip()
+        if not d:
+            return
+        try:
+            base = Path(d)
+            # 目录还没建时退到最近的已存在祖先
+            probe = base
+            while not probe.exists() and probe != probe.parent:
+                probe = probe.parent
+            usage = shutil.disk_usage(str(probe))
+            free_gb = usage.free / (1024 ** 3)
+            total_gb = usage.total / (1024 ** 3)
+            self.lb_disk.setText(f"磁盘：{free_gb:.1f} / {total_gb:.1f} GB 可用")
+            if free_gb < self.app.schedule.min_free_gb:
+                self.lb_disk.setStyleSheet("color:#d9534f;font-weight:bold")
+            else:
+                self.lb_disk.setStyleSheet("color:#9aa3b0")
+            if base.is_dir():
+                st = Storage(d)
+                used = st.total_size_gb()
+                n = len(st.scan())
+                self.lb_usage.setText(f"　本目录录像：{n} 个文件，{used:.2f} GB")
+            else:
+                self.lb_usage.setText("　（目录尚不存在，开始录制后自动创建）")
+        except OSError:
+            self.lb_disk.setText("磁盘：读取失败")
+
+    def _bitrate_kbps(self) -> int:
+        """从下拉框文本里抠出 kbps 数字（"900 kbps（推荐…）" → 900）。"""
+        txt = self.cb_bitrate.currentText()
+        head = txt.split("kbps")[0].strip()
+        try:
+            return int(head)
+        except ValueError:
+            return 900
+
+    def _update_traffic_label(self) -> None:
+        """把「上传码率」翻译成用户真正关心的流量账。
+
+        MediaMTX 只转发不转码，所以：
+          云端出流码率 == 推流码率
+          每小时流量 ≈ 码率 / 8 * 3600 = 码率 * 450 字节
+        """
+        kb = self._bitrate_kbps()
+        # 实测（_test_traffic.py）：900k 视频 + 64k 音频，云端入流 1011 kbps、
+        # 出流 978 kbps → 出流≈入流，即「云端流量 = 上传码率」。
+        # 420 MB/时 是 900k 档的实测值；估算按 (视频+音频) 计，误差 <3%。
+        mb_h = (kb + 64) * 3600 / 8 / 1024     # MB/小时（单个观看者）
+        gb_d8 = mb_h * 8 / 1024                 # 一天看 8 小时
+        gb_30 = gb_d8 * 30                      # 30 天同口径
+        self.lb_traffic.setText(
+            f"≈ {mb_h:.0f} MB/时　看8小时/天×30天 ≈ {gb_30:.0f} GB")
+        # 录音体积独立于推流：本地 crf 决定，这里只提示一句
+        self.lb_traffic.setToolTip(
+            f"单个观看者：每小时约 {mb_h:.0f} MB，每天看 8 小时约 {gb_d8:.1f} GB，"
+            f"30 天约 {gb_30:.0f} GB。\n"
+            "两个人同时观看就是两倍。云端流量按「推流码率 × 观看时长」计。")
+
+    def _gen_cam(self) -> None:
+        code = new_camcode()
+        self.ed_cam.setText(code)
+        self._copy_cam()
+
+    def _copy_cam(self) -> None:
+        code = self.ed_cam.text().strip()
+        if code:
+            QApplication.clipboard().setText(code)
+            self._append_log(f"[ui] 已复制 CamCode：{code}")
+
+    def scan_devices(self) -> None:
+        """用 ffmpeg -list_devices 枚举 dshow 设备。"""
+        from .ffmpeg_util import ffmpeg
+        import subprocess, re
+        self.cb_video.clear()
+        self.cb_audio.clear()
+        creation = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+        try:
+            r = subprocess.run(
+                [ffmpeg(), "-hide_banner", "-list_devices", "true",
+                 "-f", "dshow", "-i", "dummy"],
+                capture_output=True, timeout=20, creationflags=creation)
+        except Exception as exc:
+            self._append_log(f"[scan] 失败：{exc}")
+            return
+        text = (r.stdout + r.stderr).decode("utf-8", "replace")
+        # 三种输出格式都要能吃，实测记录：
+        #   ffmpeg 8.x：「"名字" (video)」/「"名字" (audio)」，无分节标题
+        #   ffmpeg 9.x：视频设备被标成 (none)，只有音频还是 (audio)
+        #               例：[in#0 @ ...] "1080P USB Camera" (none)
+        #   老版本    ：「DirectShow video devices」分节 + 缩进的「名字」
+        # 所以判定顺序必须是：先认 (audio)，再认 (video)/(none)，
+        # 其余带引号名字的行按分节标题兜底。Alternative name 行必须跳过，
+        # 否则会把 @device_pnp_ 之类的别名当成设备名加进列表。
+        section = None
+        for line in text.splitlines():
+            if "DirectShow video devices" in line:
+                section = "v"
+                continue
+            if "DirectShow audio devices" in line:
+                section = "a"
+                continue
+            if "Alternative name" in line:
+                continue
+            m = re.search(r'"(.+?)"', line)
+            if not m:
+                continue
+            name = m.group(1)
+            if "(audio)" in line:
+                self.cb_audio.addItem(name)
+            elif "(video)" in line or "(none)" in line:
+                self.cb_video.addItem(name)
+            elif section == "v":
+                self.cb_video.addItem(name)
+            elif section == "a":
+                self.cb_audio.addItem(name)
+        self._append_log(f"[scan] 摄像头 {self.cb_video.count()} 个，麦克风 {self.cb_audio.count()} 个")
+        self._pick_preferred_devices()
+
+    def _pick_preferred_devices(self) -> None:
+        """自动挑对默认设备。
+
+        踩过的坑：本机有三个录音设备，ffmpeg 枚举第一个是
+        「麦克风阵列 (UU远程虚拟音频设备)」——网易 UU 加速器的虚拟声卡，
+        选它录出来是静音。必须优先选和摄像头同名的那个 USB 麦克风。
+        """
+        # 视频：优先带 "USB Camera" / "Camera" 的，别选虚拟摄像头
+        vid_names = [self.cb_video.itemText(i) for i in range(self.cb_video.count())]
+        for name in vid_names:
+            low = name.lower()
+            if "camera" in low and "virtual" not in low and "uu" not in low:
+                self.cb_video.setCurrentText(name)
+                break
+
+        # 音频：优先与摄像头同名的（同一 USB 复合设备的麦克风）
+        cur_video = self.cb_video.currentText()
+        aud_names = [self.cb_audio.itemText(i) for i in range(self.cb_audio.count())]
+        if not aud_names:
+            return
+        best = None
+        # 1) 名字里包含摄像头名的主干（如 "1080P USB Camera"）
+        stem = cur_video.split("(")[-1].split(")")[0] if "(" in cur_video else cur_video
+        for name in aud_names:
+            if stem and stem.lower() in name.lower():
+                best = name
+                break
+        # 2) 退而求其次：名字里带 Camera 的
+        if best is None:
+            for name in aud_names:
+                if "camera" in name.lower():
+                    best = name
+                    break
+        # 3) 排除已知虚拟设备
+        if best is None:
+            for name in aud_names:
+                low = name.lower()
+                if not any(k in low for k in ("virtual", "uu", "steam", "vb-audio", "voicemeeter")):
+                    best = name
+                    break
+        if best:
+            self.cb_audio.setCurrentText(best)
+
+    # ------------------------------------------------------------------ #
+    def set_busy(self, busy: bool) -> None:
+        self.btn_start.setEnabled(not busy)
+        self.btn_stop.setEnabled(busy)
+
+    def start(self, auto: bool = False, force_push: bool | None = None) -> None:
+        cfg = self.app.cfg
+        cred = cfg.cred()
+        camcode = normalize_camcode(self.ed_cam.text())
+
+        push_wanted = self.chk_push.isChecked() if force_push is None else force_push
+        if self.chk_push.isChecked() != push_wanted and force_push is not None:
+            self.chk_push.setChecked(push_wanted)
+
+        if push_wanted:
+            if cred is None:
+                QMessageBox.warning(self, "缺少服务器密钥",
+                                    "要推流请先在上方「服务器」里填写 ServerKey。")
+                return
+            if not is_valid_camcode(camcode):
+                QMessageBox.warning(self, "CamCode 无效",
+                                    "CamCode 应为 8 位（不含 0/O/1/I/L），如 K7M2-9QXA。")
+                return
+            if not cred.srt_pub_pass:
+                QMessageBox.warning(
+                    self, "服务器未开启加密",
+                    "这个 ServerKey 里没有 SRT 加密口令。\n"
+                    "推流会被服务器以「passphrase not provided by client」拒绝。")
+                return
+
+        out_dir = self.ed_dir.text().strip() or cfg.record_dir
+        w, h = (int(x) for x in self.cb_res.currentText().split("x"))
+        opts = RecordOptions(
+            device_video=self.cb_video.currentText().strip() or "1080P USB Camera",
+            device_audio=self.cb_audio.currentText().strip() or "麦克风 (1080P USB Camera-Audio)",
+            width=w, height=h, fps=int(self.cb_fps.currentText()),
+            crf=self.sp_crf.value(),
+            segment_seconds=self.sp_seg.value() * 60,
+            out_dir=out_dir,
+            has_audio=self.chk_audio.isChecked(),
+            push_bitrate_k=self._bitrate_kbps(),
+        )
+        self.storage = Storage(out_dir, cfg.disk_min_free_gb)
+        self.recorder = Recorder(
+            opts,
+            on_log=lambda s: self.log_signal.emit(s),
+            on_segment=lambda p: self._enqueue_segment(p),
+            on_state=self._on_state,
+        )
+        self._started_at = time.time()
+        self._manual = not auto
+        self.set_busy(True)
+        self.recorder.start(cred, self.ed_cam.text().strip(), push=push_wanted)
+        tag = "（自动·定时规则）" if auto else ""
+        push_desc = "＋推流" if push_wanted else "（不推流）"
+        self._append_log(f"[ui] 开始录制{tag} {push_desc} → {out_dir}")
+
+    def _enqueue_segment(self, p: Path) -> None:
+        self._pending_segments.append(p)
+
+    def _reap_segments(self) -> None:
+        """把已写完的 TS 分段归档成 MP4（只在文件大小稳定后才动它）。"""
+        if self.storage is not None:
+            for p in list(self._pending_segments):
+                try:
+                    st = p.stat()
+                except OSError:
+                    self._pending_segments.remove(p)
+                    continue
+                # 只有比当前正在写的更早的分段才归档；正在写的那个会持续长大
+                age = time.time() - st.st_mtime
+                if age < 12:
+                    continue
+                self._pending_segments.remove(p)
+                mp4 = self.storage.archive_segment(p, delete_source=True)
+                if mp4:
+                    self._append_log(f"[store] 归档 {mp4.name}  "
+                                     f"{mp4.stat().st_size/1048576:.1f} MB")
+                else:
+                    self._append_log(f"[store] 归档失败 {p.name}")
+        # 水位检查 + 保留期清理 —— 必须独立于“有没有待归档分段”执行，
+        # 否则空闲时永远不会清理旧录像（曾经就是这样漏掉的）。
+        if self.storage:
+            sched = self.app.schedule
+            self.storage.min_free_gb = sched.min_free_gb
+            deleted = self.storage.enforce_watermark(sched.keep_days)
+            for d in deleted:
+                self._append_log(f"[store] 删除旧录像 {d.name}（保留 {sched.keep_days:.0f} 天）")
+
+    def _on_state(self, st: str, msg: str) -> None:
+        # 可能在 recorder 后台线程被调用 → 只发信号，不碰控件
+        self.state_signal.emit(st, msg)
+
+    def _apply_state(self, st: str, msg: str) -> None:
+        self.lb_state.setText(f"{msg}")
+        color = {"recording": "#3c9d5c", "reconnecting": "#d9a441",
+                 "error": "#d9534f", "stopped": "#888"}.get(st, "#888")
+        self.lb_state.setStyleSheet(f"font-weight:bold;color:{color}")
+
+    def _apply_remote_status(self, text: str) -> None:
+        self.lb_remote.setText(f"远程唤醒：{text}")
+        self.lb_remote.setStyleSheet("color:#d9a441")
+
+    def _append_log(self, s: str) -> None:
+        self.log.append(s)
+        sb = self.log.verticalScrollBar()
+        sb.setValue(sb.maximum())
+
+    def stop(self) -> None:
+        if self.recorder:
+            self.recorder.stop()
+            self.recorder = None
+        self._manual = False
+        self._remote_session = False
+        self._stop_heartbeat()
+        if self._remote_timer:
+            self._remote_timer.stop()
+            self._remote_timer = None
+        self._reap_segments()
+        self.set_busy(False)
+        self.lb_state.setText("已停止")
+        self.lb_state.setStyleSheet("font-weight:bold;color:#888")
+        self._append_log("[ui] 已停止")
+
+    # ------------------------------------------------------------------ #
+    # 定时调度回调（由主窗口的 Scheduler 驱动）
+    # ------------------------------------------------------------------ #
+    def on_schedule_change(self, should_record: bool, should_push: bool, desc: str) -> None:
+        """定时规则状态变化时被调用 —— 自动开/停。"""
+        if not self.chk_follow.isChecked():
+            self.lb_rule.setText(f"定时规则：{desc or '无'}（未启用手动跟随）")
+            return
+        self.lb_rule.setText(f"定时规则：{desc or '无'}")
+        running = self.recorder is not None
+        if should_record and not running:
+            self._append_log(f"[auto] 定时规则命中：{desc} —— 自动开始")
+            self.start(auto=True, force_push=should_push)
+        elif not should_record and running and not self._manual:
+            self._append_log("[auto] 定时时段结束 —— 自动停止")
+            self.stop()
+
+    # ------------------------------------------------------------------ #
+    # 远程唤醒：常驻轮询云端控制服务，收到 trigger 就自己开播
+    # ------------------------------------------------------------------ #
+    def start_remote_watch(self) -> None:
+        """按 ServerKey + CamCode 启动长轮询。配置不全就静默跳过。"""
+        cred = self.app.cfg.cred()
+        cam = normalize_camcode(self.ed_cam.text())
+        if not self.chk_remote.isChecked():
+            self.stop_remote_watch("已关闭")
+            return
+        if cred is None or not is_valid_camcode(cam):
+            self.lb_remote.setText("远程唤醒：需要先填服务器密钥和有效 CamCode")
+            self.lb_remote.setStyleSheet("color:#d9a441")
+            return
+        if self._watcher and self._watcher.camcode == cam \
+                and self._watcher.cred.host == cred.host:
+            return                                  # 已经在听同一条
+        self.stop_remote_watch("")
+        self._watcher = TriggerWatcher(
+            cred, cam,
+            on_command=self._on_remote_command,
+            on_error=self._on_remote_error,
+        )
+        self._watcher.start()
+        self.lb_remote.setText(f"远程唤醒：监听中（{cam}）")
+        self.lb_remote.setStyleSheet("color:#3c9d5c")
+        self._append_log(f"[remote] 开始监听云端命令 camcode={cam}")
+
+    def stop_remote_watch(self, text: str = "已停止") -> None:
+        if self._watcher:
+            self._watcher.stop()
+            self._watcher = None
+        if text:
+            self.lb_remote.setText(f"远程唤醒：{text}")
+            self.lb_remote.setStyleSheet("color:#9aa3b0")
+
+    def _on_remote_toggled(self, on: bool) -> None:
+        if on:
+            self.start_remote_watch()
+        else:
+            self.stop_remote_watch("已关闭")
+
+    def _on_cam_edited(self) -> None:
+        """CamCode 改了要让监听换目标，否则还在听旧的那条。"""
+        if self.chk_remote.isChecked():
+            self.start_remote_watch()
+
+    def _on_remote_error(self, msg: str) -> None:
+        # 后台线程 → 只发信号，不碰控件
+        self.remote_status.emit(f"⚠ {msg}")
+
+    def _on_remote_command(self, cmd: dict) -> None:
+        """后台线程收到命令 → 丢回主线程执行。"""
+        self.remote_command.emit(dict(cmd))
+
+    def _apply_remote_command(self, cmd: dict) -> None:
+        """主线程处理云端命令。"""
+        action = cmd.get("action")
+        cmd_id = str(cmd.get("cmd_id") or "")
+        cam = normalize_camcode(self.ed_cam.text())
+        if action == "start":
+            minutes = int(cmd.get("duration_min") or 30)
+            push = bool(cmd.get("push", True))
+            self._append_log(f"[remote] 收到开播请求：{minutes} 分钟，"
+                             f"{'含推流' if push else '仅本地录制'}")
+            if self.recorder is not None:
+                self._append_log("[remote] 已经在录制，忽略这次开播请求")
+                self._ack("live", "已在录制", cmd_id)
+                return
+            self._remote_session = True
+            self._remote_deadline = time.time() + minutes * 60
+            self.start(auto=True, force_push=push)
+            if self.recorder is not None:
+                self._ack("starting", f"{minutes}分钟", cmd_id)
+                self._arm_remote_stop(minutes)
+            else:
+                self._remote_session = False
+                self._ack("error", "启动失败（检查设备与凭证）", cmd_id)
+        elif action == "stop":
+            self._append_log("[remote] 收到停止请求")
+            if self.recorder is not None:
+                self.stop()
+            self._ack("stopped", "已按请求停止", cmd_id)
+
+    def _ack(self, stage: str, detail: str, cmd_id: str) -> None:
+        cred = self.app.cfg.cred()
+        cam = normalize_camcode(self.ed_cam.text())
+        if cred is None or not cam:
+            return
+        # 上报很快，但仍放后台，别卡住 UI
+        threading.Thread(
+            target=lambda: ControlClient(cred).ack(cam, stage, detail, cmd_id),
+            daemon=True).start()
+
+    def _arm_remote_stop(self, minutes: int) -> None:
+        """到点自动停止（用户可关掉这个行为）。"""
+        if not self.chk_live_limit.isChecked():
+            return
+        limit = min(minutes, self.sp_live_limit.value()) if minutes \
+            else self.sp_live_limit.value()
+        self._remote_timer = QTimer(self)
+        self._remote_timer.setSingleShot(True)
+        self._remote_timer.timeout.connect(
+            lambda: self._remote_timeout(limit))
+        self._remote_timer.start(int(limit * 60 * 1000))
+        self._append_log(f"[remote] {limit} 分钟后自动停止（上限）")
+        self._start_heartbeat()
+
+    def _start_heartbeat(self) -> None:
+        """每 30 秒向云端报告一次「还在直播」。
+
+        云端只靠 ack 的时间戳判断发送端是否活着。如果只在开播时回报一次，
+        超过 90 秒没动静就被判成失联 —— 明明在正常推流却被标成「已失联」。
+        """
+        self._stop_heartbeat()
+        self._hb_timer = QTimer(self)
+        self._hb_timer.timeout.connect(self._heartbeat)
+        self._hb_timer.start(30 * 1000)
+
+    def _stop_heartbeat(self) -> None:
+        if self._hb_timer is not None:
+            self._hb_timer.stop()
+            self._hb_timer = None
+
+    def _heartbeat(self) -> None:
+        if not self._remote_session or self.recorder is None:
+            self._stop_heartbeat()
+            return
+        self._ack("live", "", "")
+
+    def _remote_timeout(self, minutes: int) -> None:
+        if not self._remote_session:
+            return
+        self._append_log(f"[remote] 已达单场上限 {minutes} 分钟 —— 自动停止")
+        self._remote_session = False
+        self.stop()
+        self._ack("stopped", f"达到单场上限 {minutes} 分钟", "")
+
+
+# --------------------------------------------------------------------------- #
+# 接收端页
+# --------------------------------------------------------------------------- #
+class ViewPage(QWidget):
+    log_signal = pyqtSignal(str)
+    # Player 的回调都在后台线程里，Qt 控件必须在主线程碰 → 一律走信号。
+    frame_signal = pyqtSignal(object, int, int)
+    stats_signal = pyqtSignal(object)
+    state_signal = pyqtSignal(str, str)
+    remote_result = pyqtSignal(object, str, int)
+    remote_state = pyqtSignal(object)
+
+    def __init__(self, app: "MainWindow"):
+        super().__init__()
+        self.app = app
+        self.player: Player | None = None
+        self._auto_played = False
+        self._build()
+        self.log_signal.connect(self._append_log)
+        self.frame_signal.connect(self._on_frame)
+        self.stats_signal.connect(self._on_stats)
+        self.state_signal.connect(self._apply_state)
+        self.remote_result.connect(self._on_wake_result)
+        self.remote_state.connect(self._apply_remote_state)
+
+    def _build(self) -> None:
+        lay = QVBoxLayout(self)
+
+        top = QHBoxLayout()
+        top.addWidget(QLabel("CamCode："))
+        self.ed_cam = QLineEdit()
+        self.ed_cam.setPlaceholderText("K7M2-9QXA")
+        self.ed_cam.setFont(QFont("Consolas", 11))
+        self.ed_cam.setMaximumWidth(180)
+        top.addWidget(self.ed_cam)
+
+        top.addWidget(QLabel("协议："))
+        self.cb_proto = QComboBox()
+        # RTSP 放第一位：实测 SRT(UDP) 在本机拉流只有 16fps 且丢包花屏，
+        # RTSP/TCP 有反压不丢包、稳定 25-28fps。SRT 只在必须穿 UDP 时用。
+        self.cb_proto.addItems(["RTSP（推荐·稳定）", "SRT（低延迟·加密）", "HLS（最抗丢包）"])
+        top.addWidget(self.cb_proto)
+
+        top.addWidget(QLabel("预览："))
+        self.cb_preview = QComboBox()
+        # 预览尺寸越小，解码与管道拷贝越省，卡顿越少；不影响录像与对方上传。
+        self.cb_preview.addItems([
+            "540p（流畅，推荐）",
+            "720p（与原画一致）",
+            "360p（最省）",
+        ])
+        self.cb_preview.setToolTip(
+            "只影响你这边显示的清晰度，不影响云端流量，也不影响对方录像。\n"
+            "画面卡顿时往下调一档。")
+        top.addWidget(self.cb_preview)
+
+        self.btn_play = QPushButton("▶ 观看")
+        self.btn_play.setMinimumHeight(34)
+        self.btn_play.clicked.connect(self.start)
+        top.addWidget(self.btn_play)
+        self.btn_stop = QPushButton("■ 停止")
+        self.btn_stop.setMinimumHeight(34)
+        self.btn_stop.setEnabled(False)
+        self.btn_stop.clicked.connect(self.stop)
+        top.addWidget(self.btn_stop)
+        top.addStretch(1)
+        lay.addLayout(top)
+
+        # --- 远程唤醒：叫对方机器开摄像头 ---
+        rrow = QHBoxLayout()
+        rrow.addWidget(QLabel("远程唤醒："))
+        self.btn_wake = QPushButton("📡 请求对方开播")
+        self.btn_wake.setMinimumHeight(30)
+        self.btn_wake.setToolTip(
+            "对方软件只需处于打开状态（摄像头不用开）。\n"
+            "点击后云服务器会把命令投递给对方，它自己开始录制+推流，\n"
+            "到达时长上限会自动停止。")
+        self.btn_wake.clicked.connect(self.request_live)
+        rrow.addWidget(self.btn_wake)
+
+        self.sp_wake_min = QSpinBox()
+        self.sp_wake_min.setRange(1, 180)
+        self.sp_wake_min.setValue(30)
+        self.sp_wake_min.setSuffix(" 分钟")
+        rrow.addWidget(self.sp_wake_min)
+
+        self.btn_wake_stop = QPushButton("⏹ 请求停止")
+        self.btn_wake_stop.setMinimumHeight(30)
+        self.btn_wake_stop.clicked.connect(self.request_stop)
+        rrow.addWidget(self.btn_wake_stop)
+
+        self.lb_remote = QLabel("对方状态：未知")
+        self.lb_remote.setStyleSheet("color:#9aa3b0")
+        rrow.addWidget(self.lb_remote, 1)
+        lay.addLayout(rrow)
+
+        # 对方状态轮询（只在用户点过唤醒后才开，省请求）
+        self._remote_poll = QTimer(self)
+        self._remote_poll.timeout.connect(self._refresh_remote_state)
+
+        self.video = VideoWidget()
+        lay.addWidget(self.video, 1)
+
+        bottom = QHBoxLayout()
+        self.lb_state = QLabel("未连接")
+        self.lb_state.setStyleSheet("font-weight:bold")
+        bottom.addWidget(self.lb_state)
+        bottom.addStretch(1)
+        self.lb_stats = QLabel("")
+        self.lb_stats.setFont(QFont("Consolas", 9))
+        bottom.addWidget(self.lb_stats)
+        self.chk_audio = QCheckBox("播放声音")
+        self.chk_audio.setChecked(True)
+        bottom.addWidget(self.chk_audio)
+        lay.addLayout(bottom)
+
+        self.log = QTextEdit()
+        self.log.setReadOnly(True)
+        self.log.setFont(QFont("Consolas", 8))
+        self.log.setMaximumHeight(120)
+        self.log.document().setMaximumBlockCount(400)
+        lay.addWidget(self.log)
+
+    # ------------------------------------------------------------------ #
+    def set_busy(self, busy: bool) -> None:
+        self.btn_play.setEnabled(not busy)
+        self.btn_stop.setEnabled(busy)
+
+    def start(self) -> None:
+        cred = self.app.cfg.cred()
+        if cred is None:
+            QMessageBox.warning(self, "缺少服务器密钥", "请先填写 ServerKey。")
+            return
+        code = self.ed_cam.text().strip()
+        if not is_valid_camcode(code):
+            QMessageBox.warning(self, "CamCode 无效",
+                                "请输入发送端显示的 8 位 CamCode。")
+            return
+        proto = ["rtsp", "srt", "hls"][self.cb_proto.currentIndex()]
+        url = build_stream_url(cred, code, proto)
+
+        # 关键：先停掉正在跑的播放器。否则连点两次「观看」会有两个 ffmpeg
+        # 同时拉同一路流、各解码一份，CPU 翻倍，帧率掉到个位数。
+        if self.player is not None:
+            self._append_log("[ui] 已在播放，先停掉旧连接")
+            try:
+                self.player.stop()
+            except Exception:
+                pass
+            self.player = None
+
+        self._append_log(f"[ui] 拉流 {proto.upper()} → {code}")
+
+        # 分辨率不写死：Player 内部用 ffprobe 探真实尺寸再等比缩到预览上限。
+        # 原来写死 1280x720，发送端一改分辨率就花屏。
+        pw, ph = {
+            0: (960, 540),
+            1: (1280, 720),
+            2: (640, 360),
+        }.get(self.cb_preview.currentIndex(), (960, 540))
+        # 所有回调都必须经 pyqtSignal 中转！
+        # Player 的回调跑在它自己的后台线程里，直接调 _on_frame 会在非 GUI
+        # 线程里碰 QImage / QWidget::update()，Windows 上表现为 Qt5Core.dll
+        # 0xC0000005 访问违例 —— 整个进程无 traceback 瞬间消失。
+        self.player = Player(
+            on_frame=lambda a, w, h: self.frame_signal.emit(a, w, h),
+            on_state=lambda st, m: self.state_signal.emit(st, m),
+            on_log=lambda s: self.log_signal.emit(s),
+            on_stats=lambda st: self.stats_signal.emit(st),
+            max_width=pw,
+            max_height=ph,
+            audio=self.chk_audio.isChecked(),
+        )
+        self.set_busy(True)
+        self.video.clear("连接中…")
+        self.player.start(url)
+
+    def _on_frame(self, arr: np.ndarray, w: int, h: int) -> None:
+        # 只允许经 frame_signal 进主线程后调到这里（见 start() 里的注释）。
+        self.video.set_frame(arr, w, h)
+
+    def _on_stats(self, s: PlayerStats) -> None:
+        self.lb_stats.setText(f"{s.fps:5.1f} fps　{s.frames} 帧")
+
+    def _on_state(self, st: str, msg: str) -> None:
+        self.state_signal.emit(st, msg)
+
+    def _apply_state(self, st: str, msg: str) -> None:
+        color = {"playing": "#3c9d5c", "connecting": "#d9a441",
+                 "reconnecting": "#d9a441", "error": "#d9534f"}.get(st, "#888")
+        self.lb_state.setText(msg)
+        self.lb_state.setStyleSheet(f"font-weight:bold;color:{color}")
+
+    def _append_log(self, s: str) -> None:
+        self.log.append(s)
+
+    # ------------------------------------------------------------------ #
+    # 远程唤醒（向云端投递 trigger/stop，由对方机器自己开播）
+    # ------------------------------------------------------------------ #
+    def request_live(self) -> None:
+        cred = self.app.cfg.cred()
+        if cred is None:
+            QMessageBox.warning(self, "缺少服务器密钥", "请先填写 ServerKey。")
+            return
+        code = self.ed_cam.text().strip()
+        if not is_valid_camcode(code):
+            QMessageBox.warning(self, "CamCode 无效",
+                                "请输入对方显示的 8 位 CamCode。")
+            return
+        minutes = self.sp_wake_min.value()
+        self.btn_wake.setEnabled(False)
+        self.lb_remote.setText("对方状态：正在投递命令…")
+        self._append_log(f"[remote] 请求 {code} 开播 {minutes} 分钟")
+
+        def work():
+            r = ControlClient(cred).trigger(code, minutes, push=True)
+            self.remote_result.emit(r, code, minutes)
+        threading.Thread(target=work, daemon=True).start()
+
+    def request_stop(self) -> None:
+        cred = self.app.cfg.cred()
+        code = self.ed_cam.text().strip()
+        if cred is None or not is_valid_camcode(code):
+            return
+        self._append_log(f"[remote] 请求 {code} 停止")
+        threading.Thread(
+            target=lambda: ControlClient(cred).stop_remote(code),
+            daemon=True).start()
+        QTimer.singleShot(1200, self._refresh_remote_state)
+
+    def _on_wake_result(self, ok, code: str, minutes: int) -> None:
+        self.btn_wake.setEnabled(True)
+        if ok:
+            self.lb_remote.setText("对方状态：命令已投递，等待对方开播…")
+            self.lb_remote.setStyleSheet("color:#d9a441")
+            self._append_log("[remote] 命令已送达云端（对方会自己开摄像头）")
+            self._remote_poll.start(3000)
+            QTimer.singleShot(6000, self._refresh_remote_state)
+        else:
+            self.lb_remote.setText("对方状态：云端控制服务不可达")
+            self.lb_remote.setStyleSheet("color:#d9534f")
+            self._append_log("[remote] 投递失败 —— 检查 8443 端口与网络")
+
+    def _refresh_remote_state(self) -> None:
+        cred = self.app.cfg.cred()
+        code = self.ed_cam.text().strip()
+        if cred is None or not is_valid_camcode(code):
+            self._remote_poll.stop()
+            return
+
+        def work():
+            st = ControlClient(cred).state(code)
+            self.remote_state.emit(st)
+        threading.Thread(target=work, daemon=True).start()
+
+    def _apply_remote_state(self, st) -> None:
+        if st is None:
+            self.lb_remote.setText("对方状态：云端不可达")
+            self.lb_remote.setStyleSheet("color:#d9534f")
+            return
+        text = st.describe() if isinstance(st, ControlState) else str(st)
+        self.lb_remote.setText(f"对方状态：{text}")
+        live = isinstance(st, ControlState) and st.is_live
+        if live:
+            self.lb_remote.setStyleSheet("color:#3c9d5c")
+            # 对方已经在推流了 —— 直接开始播放，别让用户再找按钮
+            if self.player is None and not self._auto_played:
+                self._auto_played = True
+                self._append_log("[remote] 对方已开播 —— 自动开始播放")
+                QTimer.singleShot(1500, self._auto_play)
+        else:
+            self.lb_remote.setStyleSheet("color:#9aa3b0")
+            # 云端说对方已经不在播了，但我们还在拉流重连 —— 立刻收手。
+            # 否则就是对着一条不存在的流无限 404，日志刷屏、白烧 CPU。
+            if self.player is not None:
+                self._append_log("[remote] 对方已停止直播 —— 结束本地播放")
+                self.stop()
+            self._auto_played = False           # 对方已停，下次还能自动播
+
+    def _auto_play(self) -> None:
+        if self.player is not None:
+            return
+        self.start()
+
+    def stop(self) -> None:
+        if self._remote_poll.isActive():
+            self._remote_poll.stop()
+        if self.player:
+            self.player.stop()
+            self.player = None
+        self.video.clear("未连接")
+        self.set_busy(False)
+        self._append_log("[ui] 已停止")
+
+
+# --------------------------------------------------------------------------- #
+# 录像回放页
+# --------------------------------------------------------------------------- #
+class LibraryPage(QWidget):
+    # Player 回调在后台线程，同样只能用信号回主线程。
+    frame_signal = pyqtSignal(object, int, int)
+    info_signal = pyqtSignal(str)
+
+    def __init__(self, app: "MainWindow"):
+        super().__init__()
+        self.app = app
+        self.player: Player | None = None
+        self._build()
+        self.frame_signal.connect(lambda a, w, h: self.video.set_frame(a, w, h))
+        self.info_signal.connect(self.lb_info.setText)
+
+    def _build(self) -> None:
+        lay = QVBoxLayout(self)
+        top = QHBoxLayout()
+        self.ed_dir = QLineEdit()
+        self.ed_dir.setReadOnly(True)
+        top.addWidget(QLabel("目录："))
+        top.addWidget(self.ed_dir, 1)
+        btn = QPushButton("刷新")
+        btn.clicked.connect(self.refresh)
+        top.addWidget(btn)
+        btn_open = QPushButton("用资源管理器打开")
+        btn_open.clicked.connect(self._open_folder)
+        top.addWidget(btn_open)
+        lay.addLayout(top)
+
+        split = QSplitter(Qt.Horizontal)
+        self.list = QListWidget()
+        self.list.itemDoubleClicked.connect(lambda _: self.play_selected())
+        split.addWidget(self.list)
+
+        right = QWidget()
+        rl = QVBoxLayout(right)
+        self.video = VideoWidget()
+        rl.addWidget(self.video, 1)
+        ctrl = QHBoxLayout()
+        self.btn_play = QPushButton("▶ 播放选中")
+        self.btn_play.clicked.connect(self.play_selected)
+        ctrl.addWidget(self.btn_play)
+        self.btn_stop = QPushButton("■ 停止")
+        self.btn_stop.clicked.connect(self.stop)
+        ctrl.addWidget(self.btn_stop)
+        self.lb_info = QLabel("")
+        ctrl.addWidget(self.lb_info, 1)
+        rl.addLayout(ctrl)
+        split.addWidget(right)
+        split.setSizes([340, 780])
+        lay.addWidget(split, 1)
+
+    def set_dir(self, d: str) -> None:
+        self.ed_dir.setText(d)
+        self.refresh()
+
+    def refresh(self) -> None:
+        d = self.ed_dir.text().strip()
+        self.list.clear()
+        if not d or not Path(d).is_dir():
+            self.lb_info.setText("目录不存在")
+            return
+        st = Storage(d)
+        segs = st.scan()
+        for s in segs:
+            mb = s.size / 1048576
+            dur = s.duration or probe_duration(Path(s.path))
+            item = QListWidgetItem(
+                f"{s.name}   {mb:7.1f} MB   {dur:6.1f}s")
+            item.setData(Qt.UserRole, s.path)
+            self.list.addItem(item)
+        self.lb_info.setText(f"{len(segs)} 个文件，共 {st.total_size_gb():.2f} GB")
+
+    def _open_folder(self) -> None:
+        d = self.ed_dir.text().strip()
+        if d and Path(d).is_dir():
+            os.startfile(d)  # noqa: S606
+
+    def play_selected(self) -> None:
+        item = self.list.currentItem()
+        if not item:
+            return
+        path = item.data(Qt.UserRole)
+        self.stop()
+        self.lb_info.setText(f"播放 {Path(path).name}")
+        # 本地文件回放必须关掉抖动缓冲：ffmpeg 解文件不受实时限速，帧会以
+        # 几百 fps 涌进来，PacedBuffer 只会不停丢帧，画面反而变成跳跃的。
+        # 抖动缓冲是为「网络流到达不均匀」设计的，回放不需要。
+        self.player = Player(
+            on_frame=lambda a, w, h: self.frame_signal.emit(a, w, h),
+            on_state=lambda st, m: self.info_signal.emit(m),
+            max_width=1280, max_height=720, audio=True, jitter=False)
+        self.player.start(path)
+
+    def stop(self) -> None:
+        if self.player:
+            self.player.stop()
+            self.player = None
+        self.video.clear("未播放")
+
+
+# --------------------------------------------------------------------------- #
+# 主窗口
+# --------------------------------------------------------------------------- #
+class MainWindow(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.cfg: AppConfig = load_config()
+        # 定时规则单独存一个 JSON（不含密码，可随手备份/抄给别的机器）
+        self.schedule_path = config_dir() / "schedule.json"
+        self.schedule: ScheduleConfig = load_schedule(self.schedule_path)
+        self._scheduler: Scheduler | None = None
+        self.setWindowTitle(f"{APP_NAME} v{__version__}")
+        self.resize(1080, 800)
+        self._build()
+        self._start_scheduler()
+
+    def _start_scheduler(self) -> None:
+        self._scheduler = Scheduler(
+            self.schedule,
+            on_change=self._on_schedule_change,
+            interval_s=20.0,
+        )
+        self._scheduler.start()
+
+    def _on_schedule_change(self, rec: bool, push: bool, desc: str) -> None:
+        """Scheduler 在后台线程回调，必须切回 UI 线程。"""
+        QTimer.singleShot(
+            0, lambda: self.send_page.on_schedule_change(rec, push, desc))
+
+    def _build(self) -> None:
+        central = QWidget()
+        self.setCentralWidget(central)
+        lay = QVBoxLayout(central)
+
+        # 顶部：服务器密钥
+        top = QHBoxLayout()
+        self.lb_server = QLabel("未配置服务器")
+        self.lb_server.setFont(QFont("Microsoft YaHei", 10))
+        top.addWidget(self.lb_server, 1)
+        btn_key = QPushButton("服务器密钥…")
+        btn_key.clicked.connect(self.edit_server_key)
+        top.addWidget(btn_key)
+        lay.addLayout(top)
+
+        self.tabs = QTabWidget()
+        self.send_page = SendPage(self)
+        self.view_page = ViewPage(self)
+        self.schedule_page = SchedulePage(self)
+        self.lib_page = LibraryPage(self)
+        self.tabs.addTab(self.send_page, "发送端 · 录制推流")
+        self.tabs.addTab(self.view_page, "接收端 · 观看")
+        self.tabs.addTab(self.schedule_page, "定时规则")
+        self.tabs.addTab(self.lib_page, "录像回放")
+        lay.addWidget(self.tabs, 1)
+
+        # 定时规则被改动后立刻重新判定一次，不用等 20 秒轮询
+        self.schedule_page.changed.connect(self._on_schedule_edited)
+
+        self.status = QStatusBar()
+        self.setStatusBar(self.status)
+
+        self._refresh_server_label()
+        self._apply_config_to_ui()
+
+        self._clock = QTimer(self)
+        self._clock.timeout.connect(self._tick)
+        self._clock.start(1000)
+
+    def _on_schedule_edited(self) -> None:
+        """规则改了：同步到调度器并立即重判。"""
+        if self._scheduler:
+            self._scheduler.config = self.schedule
+            self._scheduler.poke()
+        if self.send_page.storage:
+            self.send_page.storage.min_free_gb = self.schedule.min_free_gb
+
+    def _apply_config_to_ui(self) -> None:
+        cfg = self.cfg
+        sp = self.send_page
+        if not sp.ed_dir.text():
+            sp.ed_dir.setText(cfg.record_dir)
+        if cfg.camcode:
+            sp.ed_cam.setText(cfg.camcode)
+            self.view_page.ed_cam.setText(cfg.camcode)
+        sp.sp_crf.setValue(cfg.record_crf)
+        sp.sp_seg.setValue(max(1, cfg.record_segment_minutes))
+        # 上传码率档位：把保存的 kbps 映射回下拉索引
+        _bt = [600, 800, 900, 1200, 1500]
+        try:
+            sp.cb_bitrate.setCurrentIndex(_bt.index(int(cfg.push_bitrate_k)))
+        except ValueError:
+            sp.cb_bitrate.setCurrentIndex(2)
+        sp._update_traffic_label()
+        # 远程唤醒开关与上限（记住上次选择）
+        sp.chk_remote.setChecked(bool(cfg.remote_wake))
+        sp.sp_live_limit.setValue(max(1, int(cfg.live_limit_min or 30)))
+        sp.chk_live_limit.setChecked(bool(cfg.live_auto_stop))
+        self.lib_page.set_dir(cfg.record_dir)
+        if not sp.ed_dir.text().strip():
+            sp.ed_dir.setText(str(Path.home() / "CamRelay" / "recordings"))
+        sp._update_disk()
+        # 启动就把设备列表填好，别让用户看到两个空下拉框。
+        # 放到事件循环启动后执行，避免 ffmpeg -list_devices 拖慢窗口显示。
+        QTimer.singleShot(120, sp.scan_devices)
+        # 有完整配置就立刻开始听远程命令（摄像头不用开）
+        QTimer.singleShot(400, sp.start_remote_watch)
+
+    def _refresh_server_label(self) -> None:
+        c = self.cfg.cred()
+        if c:
+            self.lb_server.setText(
+                f"服务器：{c.host}:{c.srt_port}（SRT 加密）"
+                + ("　🔒 加密" if c.srt_pub_pass else "　⚠ 无口令")
+            )
+            self.lb_server.setStyleSheet("color:#3c9d5c")
+        else:
+            self.lb_server.setText("未配置服务器 —— 点右侧按钮粘贴 ServerKey")
+            self.lb_server.setStyleSheet("color:#d9a441")
+
+    def edit_server_key(self) -> None:
+        dlg = ServerKeyDialog(self, self.cfg.cred())
+        if dlg.exec_() != QDialog.Accepted:
+            return
+        text = dlg.value()
+        try:
+            decode_server_key(text)
+        except ValueError as exc:
+            QMessageBox.critical(self, "密钥无效", str(exc))
+            return
+        self.cfg.server_key = text
+        save_config(self.cfg)
+        self._refresh_server_label()
+        self.status.showMessage("服务器密钥已保存（本机加密）", 4000)
+
+    def _tick(self) -> None:
+        # 定期把 CamCode/参数落盘，避免用户忘了设置
+        cfg = self.cfg
+        changed = False
+        code = self.send_page.ed_cam.text().strip()
+        if code and code != cfg.camcode:
+            cfg.camcode = code
+            changed = True
+        d = self.send_page.ed_dir.text().strip()
+        if d and d != cfg.record_dir:
+            cfg.record_dir = d
+            changed = True
+        crf = self.send_page.sp_crf.value()
+        if crf != cfg.record_crf:
+            cfg.record_crf = crf
+            changed = True
+        seg = self.send_page.sp_seg.value()
+        if seg != cfg.record_segment_minutes:
+            cfg.record_segment_minutes = seg
+            changed = True
+        rw = self.send_page.chk_remote.isChecked()
+        if rw != cfg.remote_wake:
+            cfg.remote_wake = rw
+            changed = True
+        lim = self.send_page.sp_live_limit.value()
+        if lim != cfg.live_limit_min:
+            cfg.live_limit_min = lim
+            changed = True
+        las = self.send_page.chk_live_limit.isChecked()
+        if las != cfg.live_auto_stop:
+            cfg.live_auto_stop = las
+            changed = True
+        bk = self.send_page._bitrate_kbps()
+        if bk != cfg.push_bitrate_k:
+            cfg.push_bitrate_k = bk
+            changed = True
+        if changed:
+            try:
+                save_config(cfg)
+            except OSError:
+                pass
+
+    def closeEvent(self, ev):
+        if self._scheduler:
+            self._scheduler.stop()
+        try:
+            self.send_page.stop_remote_watch("")
+        except Exception:
+            pass
+        for page in (self.send_page, self.view_page, self.lib_page):
+            try:
+                page.stop()
+            except Exception:
+                pass
+        try:
+            save_config(self.cfg)
+        except OSError:
+            pass
+        super().closeEvent(ev)

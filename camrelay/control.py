@@ -1,0 +1,191 @@
+"""云端控制服务客户端：观看端远程触发直播 / 发送端轮询命令。
+
+云端服务（camrelay-control/server.py）只做一件事：
+    在发送端和观看端之间递话，因为发送端通常在内网，观看端连不进去。
+
+    观看端  --POST /trigger-->  云端  <--长轮询 /poll--  发送端
+    观看端  --GET  /state---->  云端  <--POST /ack-----  发送端
+
+两套身份与 MediaMTX 一致（用户名/密码由 ServerKey 携带，见 credentials.py）：
+    观看端账号 —— 只能 trigger / stop / state
+    发送端账号 —— 只能 poll / ack / state
+"""
+from __future__ import annotations
+
+import base64
+import json
+import threading
+import time
+import urllib.error
+import urllib.request
+from dataclasses import dataclass
+from typing import Callable, Optional
+
+from .credentials import ServerCred
+
+
+@dataclass
+class ControlState:
+    """云端回报的某路摄像头的状态。"""
+    camcode: str = ""
+    phase: str = ""          # requested / dispatching / starting / live / stopped / error
+    cmd_id: str = ""
+    duration_min: int = 0
+    detail: str = ""
+    since: float = 0.0
+    pending: bool = False
+    online: bool = False
+
+    @property
+    def is_live(self) -> bool:
+        return self.phase in ("live", "starting", "dispatching")
+
+    def describe(self) -> str:
+        m = {
+            "requested": "已请求开播，等待摄像头响应…",
+            "dispatching": "摄像头已接单，正在启动…",
+            "starting": "摄像头正在采集…",
+            "live": "直播中",
+            "stopping": "正在停止…",
+            "stopped": "已停止",
+            "error": "出错",
+        }.get(self.phase, self.phase or "未知")
+        if self.detail and self.phase in ("error", "live"):
+            m += f"（{self.detail}）"
+        return m
+
+
+class ControlClient:
+    """封装 HTTP 调用；所有方法都失败返回 None/False，不抛异常。"""
+
+    def __init__(self, cred: ServerCred, timeout: float = 8.0):
+        self.cred = cred
+        self.timeout = timeout
+        self.base = cred.control_base()      # http://host:8443
+
+    # ------------------------------------------------------------------ #
+    def _req(self, path: str, *, role: str, data: Optional[dict] = None,
+             timeout: Optional[float] = None) -> Optional[dict]:
+        url = self.base + path
+        body = None
+        headers = {"Accept": "application/json"}
+        if data is not None:
+            body = json.dumps(data, ensure_ascii=False).encode("utf-8")
+            headers["Content-Type"] = "application/json; charset=utf-8"
+        user, pw = (self.cred.view_user, self.cred.view_pw) if role == "view" \
+            else (self.cred.pub_user, self.cred.pub_pw)
+        tok = base64.b64encode(f"{user}:{pw}".encode("utf-8")).decode("ascii")
+        headers["Authorization"] = f"Basic {tok}"
+        req = urllib.request.Request(url, data=body, headers=headers,
+                                     method="POST" if data is not None else "GET")
+        try:
+            with urllib.request.urlopen(req, timeout=timeout or self.timeout) as r:
+                raw = r.read()
+            return json.loads(raw.decode("utf-8"))
+        except (urllib.error.HTTPError, urllib.error.URLError, OSError,
+                json.JSONDecodeError):
+            return None
+
+    # --- 观看端 -------------------------------------------------------- #
+    def trigger(self, camcode: str, duration_min: int = 30,
+                push: bool = True) -> Optional[dict]:
+        return self._req("/api/v1/trigger", role="view",
+                         data={"camcode": camcode,
+                               "duration_min": duration_min,
+                               "push": push})
+
+    def stop_remote(self, camcode: str) -> Optional[dict]:
+        return self._req("/api/v1/stop", role="view", data={"camcode": camcode})
+
+    # --- 发送端 -------------------------------------------------------- #
+    def poll(self, camcode: str, wait: float = 20.0) -> Optional[dict]:
+        # 长轮询要留出比 wait 更长的超时，否则云端还没回就先断
+        return self._req(f"/api/v1/poll?camcode={camcode}&wait={wait:.0f}",
+                         role="pub", timeout=wait + 8.0)
+
+    def ack(self, camcode: str, stage: str, detail: str = "",
+            cmd_id: str = "") -> Optional[dict]:
+        return self._req("/api/v1/ack", role="pub",
+                         data={"camcode": camcode, "stage": stage,
+                               "detail": detail, "cmd_id": cmd_id})
+
+    # --- 双方 ---------------------------------------------------------- #
+    def state(self, camcode: str) -> Optional[ControlState]:
+        r = self._req(f"/api/v1/state?camcode={camcode}", role="view")
+        if r is None:
+            r = self._req(f"/api/v1/state?camcode={camcode}", role="pub")
+        if not r:
+            return None
+        st = r.get("state") or {}
+        return ControlState(
+            camcode=r.get("camcode", camcode),
+            phase=str(st.get("phase") or ""),
+            cmd_id=str(st.get("cmd_id") or ""),
+            duration_min=int(st.get("duration_min") or 0),
+            detail=str(st.get("detail") or ""),
+            since=float(st.get("since") or 0),
+            pending=bool(r.get("pending")),
+        )
+
+    def reachable(self) -> bool:
+        """云端 8443 是否可达（安全组没放行时会 False）。"""
+        r = self._req("/healthz", role="view", timeout=4.0)
+        return bool(r and r.get("ok"))
+
+
+class TriggerWatcher:
+    """发送端后台线程：长轮询云端命令，收到就回调。
+
+    回调发生在后台线程，GUI 侧必须自己切回主线程。
+    """
+
+    def __init__(self, cred: ServerCred, camcode: str,
+                 on_command: Callable[[dict], None],
+                 on_error: Optional[Callable[[str], None]] = None,
+                 interval_s: float = 2.0):
+        self.cred = cred
+        self.camcode = camcode
+        self.on_command = on_command
+        self.on_error = on_error or (lambda s: None)
+        self.interval_s = interval_s
+        self._stop = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+        self._client = ControlClient(cred, timeout=8.0)
+        self._fail = 0
+
+    def start(self) -> None:
+        if self._thread and self._thread.is_alive():
+            return
+        self._stop.clear()
+        self._thread = threading.Thread(target=self._loop, daemon=True,
+                                        name="TriggerWatcher")
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._thread:
+            self._thread.join(timeout=3)
+            self._thread = None
+
+    def _loop(self) -> None:
+        while not self._stop.is_set():
+            try:
+                r = self._client.poll(self.camcode, wait=20.0)
+            except Exception as exc:          # noqa: BLE001
+                r = None
+                self.on_error(f"轮询异常：{exc}")
+            if self._stop.is_set():
+                break
+            if r is None:
+                # 云端不可达：退避，别把日志刷爆
+                self._fail = min(self._fail + 1, 6)
+                self.on_error("云端控制服务不可达")
+                self._stop.wait(self.interval_s * self._fail)
+                continue
+            self._fail = 0
+            cmd = r.get("cmd")
+            if cmd:
+                try:
+                    self.on_command(cmd)
+                except Exception as exc:      # noqa: BLE001
+                    self.on_error(f"处理命令失败：{exc}")

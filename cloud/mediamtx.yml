@@ -1,0 +1,105 @@
+###############################################
+# MediaMTX 配置模板 —— 云端只中转，不落盘
+#
+# 使用前必须替换下面 5 个占位符（推荐直接用 rotate-keys.py 自动生成，别手工填）：
+#   REPLACE_WITH_HASH_OF_PUB_PASSWORD   = "sha256:" + base64(sha256(推流密码))
+#   REPLACE_WITH_HASH_OF_VIEW_PASSWORD  = "sha256:" + base64(sha256(观看密码))
+#   REPLACE_WITH_32_CHAR_PUB_PASSPHRASE = 32 字符随机串（SRT 推流 AES 口令）
+#   REPLACE_WITH_32_CHAR_READ_PASSPHRASE= 32 字符随机串（SRT 拉流 AES 口令）
+#   YOUR_PUBLIC_IP                      = 服务器公网 IP（WebRTC 需要）
+#
+# 生成哈希的一行命令：
+#   python3 -c "import hashlib,base64;print('sha256:'+base64.b64encode(hashlib.sha256(b'你的密码').digest()).decode())"
+
+# 端口: RTSP 8554 / RTMP 1935 / HLS 8888 / WebRTC 8889(+UDP 8189) / SRT 8890 / API 9997(仅本地)
+###############################################
+
+logLevel: info
+
+# 控制 API 只监听本地，由控制服务代理，不对外暴露
+api: yes
+apiAddress: 127.0.0.1:9997
+
+###############################################
+# 鉴权：推流用一个账号，拉流用一个账号
+
+authMethod: internal
+authInternalUsers:
+  # 推流账号：只能 publish
+  - user: pub
+    pass: sha256:REPLACE_WITH_HASH_OF_PUB_PASSWORD
+    ips: []
+    permissions:
+      - action: publish
+  # 拉流账号：只能 read / playback
+  - user: view
+    pass: sha256:REPLACE_WITH_HASH_OF_VIEW_PASSWORD
+    ips: []
+    permissions:
+      - action: read
+      - action: playback
+  # 本机管理：全部权限，仅 127.0.0.1
+  - user: any
+    pass:
+    ips: ['127.0.0.1', '::1']
+    permissions:
+      - action: api
+      - action: metrics
+      - action: pprof
+
+###############################################
+# RTSP
+rtsp: yes
+rtspAddress: :8554
+# 只走 TCP：UDP 传输还需额外放行 8000/8001，不值得
+rtspTransports: [tcp]
+
+###############################################
+# RTMP
+rtmp: yes
+rtmpAddress: :1935
+
+###############################################
+# HLS（浏览器兼容兜底，延迟较高）
+hls: yes
+hlsAddress: :8888
+hlsAlwaysRemux: no
+hlsVariant: lowLatency
+hlsSegmentDuration: 1s
+hlsPartDuration: 200ms
+hlsSegmentCount: 7
+
+###############################################
+# WebRTC（首选播放方式，延迟最低）
+webrtc: yes
+webrtcAddress: :8889
+webrtcEncryption: no
+webrtcAllowOrigins: ['*']
+webrtcLocalUDPAddress: :8189
+webrtcLocalTCPAddress: :8189
+webrtcIPsFromInterfaces: yes
+webrtcAdditionalHosts: [YOUR_PUBLIC_IP]
+
+###############################################
+# SRT（推流主用，支持加密）
+srt: yes
+srtAddress: :8890
+srtMinLatency: 120ms
+
+###############################################
+# MoQ 关闭，省内存
+moq: no
+
+###############################################
+# 录制：关闭 —— 录制全部在发送端本地完成
+pathDefaults:
+  record: no
+  # 即使不录制，也保留源超时设置，避免推流断开后长时间挂空
+  sourceOnDemand: no
+  runOnInitRestart: no
+  # SRT 端到端 AES-256 加密口令（推流与拉流各一把）
+  srtPublishPassphrase: REPLACE_WITH_32_CHAR_PUB_PASSPHRASE
+  srtReadPassphrase: REPLACE_WITH_32_CHAR_READ_PASSPHRASE
+
+paths:
+  all_others:
