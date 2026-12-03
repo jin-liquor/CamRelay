@@ -58,10 +58,12 @@ class ControlState:
 class ControlClient:
     """封装 HTTP 调用；所有方法都失败返回 None/False，不抛异常。"""
 
-    def __init__(self, cred: ServerCred, timeout: float = 15.0):
+    def __init__(self, cred: ServerCred, timeout: float = 15.0,
+                 ssl_context=None):
         self.cred = cred
         self.timeout = timeout
-        self.base = cred.control_base()      # http://host:8443
+        self.ssl_context = ssl_context
+        self.base = cred.control_base()
 
     # ------------------------------------------------------------------ #
     @staticmethod
@@ -92,7 +94,8 @@ class ControlClient:
         # 这里对「连不上」重试，对 HTTP 4xx/5xx 这种明确答复不重试。
         for attempt in range(retries + 1):
             try:
-                with urllib.request.urlopen(req, timeout=timeout or self.timeout) as r:
+                with urllib.request.urlopen(req, timeout=timeout or self.timeout,
+                                            context=self.ssl_context) as r:
                     raw = r.read()
                 return json.loads(raw.decode("utf-8"))
             except urllib.error.HTTPError:

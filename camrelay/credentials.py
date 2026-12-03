@@ -60,11 +60,13 @@ class ServerCred:
     srt_pub_pass: str = ""
     srt_read_pass: str = ""
     name: str = ""
+    control_https: bool = False
 
     # --- 便捷 URL 构造 --------------------------------------------------- #
     def control_base(self) -> str:
-        """云端控制服务地址（远程触发直播用）。"""
-        return f"http://{self.host}:{self.ctrl_port}"
+        """云端控制服务地址；旧 ServerKey 缺少标志时仍使用 HTTP。"""
+        scheme = "https" if self.control_https else "http"
+        return f"{scheme}://{self.host}:{self.ctrl_port}"
 
     def srt_publish_url(self, camcode: str, latency_ms: int = 200) -> str:
         path = camcode_to_path(camcode)
@@ -277,6 +279,7 @@ class AppConfig:
 
     server_key: str = ""
     camcode: str = ""
+    control_https: bool = False
     record_dir: str = ""
     last_mode: str = "send"
     # 录制参数
@@ -301,7 +304,9 @@ class AppConfig:
         if not self.server_key:
             return None
         try:
-            return decode_server_key(self.server_key)
+            cred = decode_server_key(self.server_key)
+            cred.control_https = self.control_https
+            return cred
         except ValueError:
             return None
 

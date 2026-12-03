@@ -27,6 +27,7 @@ import base64
 import json
 import os
 import signal
+import ssl
 import threading
 import time
 import uuid
@@ -37,6 +38,8 @@ from urllib.parse import urlparse, parse_qs
 # --------------------------------------------------------------------------- #
 CONFIG = {
     "listen": os.environ.get("CR_LISTEN", "0.0.0.0:8443"),
+    "tls_cert": os.environ.get("CR_TLS_CERT", ""),
+    "tls_key": os.environ.get("CR_TLS_KEY", ""),
     "state_file": os.environ.get("CR_STATE", "/opt/camrelay-control/state.json"),
     # 观看端账号 —— 允许触发/停止
     "view_auth": os.environ.get("CR_VIEW_AUTH", "view:CHANGE_ME"),
@@ -322,6 +325,16 @@ def main() -> None:
     host, _, port = CONFIG["listen"].rpartition(":")
     srv = ThreadingHTTPServer((host or "0.0.0.0", int(port)), Handler)
     srv.daemon_threads = True
+    cert_path = CONFIG["tls_cert"]
+    key_path = CONFIG["tls_key"]
+    use_tls = bool(cert_path and key_path)
+    if use_tls:
+        tls_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        tls_context.load_cert_chain(certfile=cert_path, keyfile=key_path)
+        srv.socket = tls_context.wrap_socket(srv.socket, server_side=True)
+    else:
+        _log("WARNING: TLS is disabled; Basic credentials and control traffic are sent in plaintext HTTP. "
+             "Set both CR_TLS_CERT and CR_TLS_KEY to enable HTTPS.")
 
     def bye(*_a):
         _log("shutting down")
@@ -331,7 +344,8 @@ def main() -> None:
     signal.signal(signal.SIGTERM, bye)
     signal.signal(signal.SIGINT, bye)
 
-    _log(f"listening on {CONFIG['listen']}  "
+    scheme = "https" if use_tls else "http"
+    _log(f"listening on {scheme}://{CONFIG['listen']}  "
          f"default={CONFIG['default_minutes']}min max={CONFIG['max_minutes']}min")
     srv.serve_forever()
     _log("stopped")

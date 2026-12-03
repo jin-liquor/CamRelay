@@ -41,8 +41,20 @@ class TimeWindow:
             return False
         if a < b:
             return a <= cur < b
-        # 跨零点，例如 22:00-02:00
+        # 跨零点，例如 22:00-02:00；终点仍为右开边界。
         return cur >= a or cur < b
+
+    def anchor_datetime(self, when: _dt.datetime) -> _dt.datetime:
+        """返回该时刻所属的规则起始日。
+
+        跨午夜窗口的午夜后部分归属于前一日；因此周一 22:00-02:00
+        在周二 01:00 仍按周一规则判断。等起止时间的窗口视为空窗口。
+        """
+        a, b = self.minutes_range()
+        cur = when.hour * 60 + when.minute
+        if a > b and cur < b:
+            return when - _dt.timedelta(days=1)
+        return when
 
 
 @dataclass
@@ -60,19 +72,30 @@ class ScheduleRule:
 
     # ------------------------------------------------------------------ #
     def active_at(self, when: _dt.datetime) -> bool:
+        """判断时刻是否命中规则。
+
+        对跨午夜窗口，午夜后的部分按窗口起始日归属：例如周一
+        22:00-02:00 在周二 01:00 仍属于周一。指定日期也采用同一
+        起始日语义，因此日期列表填写窗口开始的日期；结束时刻右开。
+        起止相同的窗口视为空窗口。
+        """
         if not self.enabled:
             return False
-        # 日期白名单优先
-        if self.dates:
-            ds = when.strftime("%Y-%m-%d")
-            if ds not in self.dates:
-                return False
-        else:
-            # 星期全不勾 = 每天都算（避免 None/空列表直接崩掉）
-            wd = self.weekdays if self.weekdays else list(range(7))
-            if when.weekday() not in wd:
-                return False
-        return any(w.contains(when) for w in self.windows)
+        for window in self.windows:
+            if not window.contains(when):
+                continue
+            rule_day = window.anchor_datetime(when)
+            # 日期白名单优先，并按跨午夜窗口的起始日判断。
+            if self.dates:
+                if rule_day.strftime("%Y-%m-%d") not in self.dates:
+                    continue
+            else:
+                # 星期全不勾 = 每天都算（避免 None/空列表直接崩掉）。
+                wd = self.weekdays if self.weekdays else list(range(7))
+                if rule_day.weekday() not in wd:
+                    continue
+            return True
+        return False
 
     def describe(self) -> str:
         wd = self.weekdays if self.weekdays else list(range(7))
@@ -148,7 +171,7 @@ class Scheduler:
         self.interval_s = interval_s
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
-        self._last: Optional[bool] = None
+        self._last: Optional[tuple[bool, bool]] = None
 
     def start(self) -> None:
         self._stop.clear()
@@ -173,8 +196,10 @@ class Scheduler:
 
     def _tick(self) -> None:
         rec, push, desc = self.config.should_record_at(_dt.datetime.now())
-        if rec != self._last:
-            self._last = rec
+        state = (rec, push)
+        # desc 是展示文本，不代表有效动作状态；只因规则描述变化不打断录制。
+        if state != self._last:
+            self._last = state
             self.on_change(rec, push, desc)
 
     # 立刻重新判定（用户改规则后调用，不用等下一个周期）
