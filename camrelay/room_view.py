@@ -37,16 +37,62 @@ class RoomStreamRecorder:
         self.url = url
         self.output = output
         self.process: subprocess.Popen | None = None
+        self.state = "idle"
+        self.error = ""
+        self._stderr_thread: threading.Thread | None = None
 
-    def start(self) -> None:
-        self.output.parent.mkdir(parents=True, exist_ok=True)
-        self.process = subprocess.Popen(
-            [ffmpeg(), "-hide_banner", "-loglevel", "error", "-nostdin",
-             "-i", self.url, "-map", "0:v?", "-map", "0:a?", "-c", "copy",
-             "-f", "mpegts", str(self.output)],
-            stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
+    @property
+    def size_bytes(self) -> int:
+        try:
+            return self.output.stat().st_size
+        except OSError:
+            return 0
+
+    def start(self) -> bool:
+        if self.process is not None and self.process.poll() is None:
+            return True
+        self.state = "starting"
+        self.error = ""
+        creation = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+        try:
+            self.output.parent.mkdir(parents=True, exist_ok=True)
+            self.process = subprocess.Popen(
+                [ffmpeg(), "-hide_banner", "-loglevel", "error", "-y",
+                 "-i", self.url, "-map", "0:v?", "-map", "0:a?", "-c", "copy",
+                 "-f", "mpegts", str(self.output)],
+                stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE, creationflags=creation,
+            )
+        except OSError as exc:
+            self.process = None
+            self.state = "error"
+            self.error = str(exc)
+            return False
+        self._stderr_thread = threading.Thread(
+            target=self._drain_stderr, daemon=True, name="RoomRecordStderr")
+        self._stderr_thread.start()
+        self.state = "recording"
+        return True
+
+    def _drain_stderr(self) -> None:
+        process = self.process
+        if process is None or process.stderr is None:
+            return
+        for raw in iter(process.stderr.readline, b""):
+            text = raw.decode("utf-8", "replace").strip()
+            if text:
+                self.error = text
+
+    def refresh(self) -> str:
+        process = self.process
+        if process is not None and process.poll() is not None:
+            if process.returncode == 0:
+                self.state = "stopped"
+            else:
+                self.state = "error"
+                if not self.error:
+                    self.error = f"ffmpeg 退出码 {process.returncode}"
+        return self.state
 
     def stop(self) -> None:
         process = self.process
@@ -54,8 +100,8 @@ class RoomStreamRecorder:
         if process is None:
             return
         try:
-            if process.stdin:
-                process.stdin.write(b"q\\n")
+            if process.stdin and process.poll() is None:
+                process.stdin.write(b"q\n")
                 process.stdin.flush()
         except (BrokenPipeError, OSError):
             pass
@@ -67,6 +113,9 @@ class RoomStreamRecorder:
                 process.wait(timeout=2)
             except OSError:
                 pass
+        self.state = "stopped" if process.returncode == 0 else "error"
+        if self.state == "error" and not self.error:
+            self.error = f"ffmpeg 退出码 {process.returncode}"
 
 
 class RoomTile(QWidget):
@@ -494,6 +543,7 @@ class RoomView(QWidget):
                     tile.name = member.get("name", "未命名")
                     tile.title.setText(tile.name)
         self._sync_players()
+        self._sync_room_recording(self.chk_room_record.isChecked())
 
     def _rebuild_grid(self):
         while self.grid.count():
@@ -601,6 +651,83 @@ class RoomView(QWidget):
                              args=(mid, replaced.get(mid), player, url, token),
                              daemon=True, name=f"RoomPlayer-{mid}").start()
 
+    def _sync_room_recording(self, checked: bool):
+        """Keep one recorder per remote published stream while recording is enabled."""
+        if not checked or self._client is None:
+            self._stop_room_recorders()
+            self._update_room_record_status()
+            return
+
+        wanted = {
+            str(member.get("member_id")): str(member.get("read_url"))
+            for member in self._members
+            if member.get("member_id") and member.get("read_url")
+            and member.get("member_id") != self._self_member_id
+            and member.get("online", True)
+        }
+        for member_id, recorder in list(self._room_recorders.items()):
+            if wanted.get(member_id) != self._room_record_specs.get(member_id):
+                recorder.stop()
+                self._room_recorders.pop(member_id, None)
+                self._room_record_specs.pop(member_id, None)
+        for member in self._members:
+            member_id = str(member.get("member_id", ""))
+            url = wanted.get(member_id)
+            if not url or member_id in self._room_recorders:
+                continue
+            room_code = re.sub(r"[^A-Za-z0-9_-]", "", self.lb_code.text().strip()) or "room"
+            member_name = re.sub(r"[^\w-]", "_",
+                                 str(member.get("name", member_id)), flags=re.UNICODE).strip("_") or member_id
+            stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+            output_dir = Path(self.app.cfg.record_dir or
+                              (Path.home() / "CamRelay" / "recordings"))
+            output = output_dir / "rooms" / f"{room_code}_{member_name}_{stamp}.ts"
+            recorder = RoomStreamRecorder(url, output)
+            self._room_recorders[member_id] = recorder
+            self._room_record_specs[member_id] = url
+            if not recorder.start():
+                self._notice(f"成员 {member_name} 的房间录制启动失败：{recorder.error}")
+        if self._room_recorders and not self._record_status_timer.isActive():
+            self._record_status_timer.start()
+        self._update_room_record_status()
+
+    def _stop_room_recorders(self):
+        self._record_status_timer.stop()
+        recorders, self._room_recorders = self._room_recorders, {}
+        self._room_record_specs.clear()
+        for recorder in recorders.values():
+            recorder.stop()
+
+    def _update_room_record_status(self):
+        active = []
+        failed = []
+        ended = []
+        total_bytes = 0
+        for member_id, recorder in list(self._room_recorders.items()):
+            state = recorder.refresh()
+            total_bytes += recorder.size_bytes
+            member = next((m for m in self._members
+                           if str(m.get("member_id")) == member_id), {})
+            name = str(member.get("name", member_id))
+            if state == "recording":
+                active.append(name)
+            elif state == "error":
+                failed.append(f"{name}: {recorder.error or 'ffmpeg异常退出'}")
+            elif state == "stopped":
+                ended.append(name)
+        size_mb = total_bytes / (1024 * 1024)
+        if active:
+            status = f"录制 {', '.join(active)} · {size_mb:.1f} MB"
+        elif failed:
+            status = f"录制失败：{'; '.join(failed)} · {size_mb:.1f} MB"
+        elif ended:
+            status = f"录制已结束：{', '.join(ended)} · {size_mb:.1f} MB"
+        elif self._client:
+            status = "等待远端成员推流" if self.chk_room_record.isChecked() else "录制已关闭"
+        else:
+            status = "未加入房间"
+        self.lb_record.setText(status)
+
     def _replace_player(self, member_id: str, old_player: Player | None,
                         player: Player, url: str, token: int):
         if old_player:
@@ -663,6 +790,7 @@ class RoomView(QWidget):
             return
         self._generation += 1
         self._heartbeat_timer.stop()
+        self._stop_room_recorders()
         self.btn_leave.setEnabled(False)
         client = self._client
         self._start_request("leave", client.leave)
@@ -685,6 +813,7 @@ class RoomView(QWidget):
 
     def _clear_room(self, notice: str):
         self._heartbeat_timer.stop()
+        self._stop_room_recorders()
         self._stop_players()
         if self._client:
             self._client.clear_token()
@@ -703,6 +832,7 @@ class RoomView(QWidget):
         """主窗口关闭或切页时调用；不等待网络和 ffmpeg 回收。"""
         self._generation += 1
         self._heartbeat_timer.stop()
+        self._stop_room_recorders()
         self._stop_players()
         client = self._client
         self._client = None
