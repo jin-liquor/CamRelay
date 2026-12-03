@@ -105,8 +105,8 @@ class Console(QFrame):
         self.edit.document().setMaximumBlockCount(1500)
         lay.addWidget(self.edit, 1)
 
-        self.setMinimumHeight(150)
-        self.setMaximumHeight(240)
+        self.setMinimumHeight(110)
+        self.setMaximumHeight(220)
         self.btn_clear.clicked.connect(self.edit.clear)
         self.btn_fold.clicked.connect(self.toggle_fold)
         self.btn_copy.clicked.connect(self._copy_all)
@@ -135,5 +135,5 @@ class Console(QFrame):
         self._folded = not self._folded
         self.edit.setVisible(not self._folded)
         self.btn_fold.setText("展开" if self._folded else "收起")
-        self.setMaximumHeight(34 if self._folded else 240)
-        self.setMinimumHeight(34 if self._folded else 150)
+        self.setMaximumHeight(34 if self._folded else 220)
+        self.setMinimumHeight(34 if self._folded else 110)

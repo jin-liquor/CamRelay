@@ -15,7 +15,7 @@ from PyQt5.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QGridLayout,
     QLabel, QLineEdit, QPushButton, QTextEdit, QFileDialog,
     QMessageBox, QGroupBox, QComboBox, QSpinBox, QCheckBox, QSplitter,
-    QListWidget, QListWidgetItem, QFrame, QDialog, QDialogButtonBox,
+    QListWidget, QListWidgetItem, QFrame, QDialog, QDialogButtonBox, QScrollArea,
     QFormLayout, QProgressBar, QStackedWidget, QButtonGroup, QSizePolicy,
 )
 
@@ -1335,7 +1335,15 @@ class MainWindow(QMainWindow):
         self.schedule: ScheduleConfig = load_schedule(self.schedule_path)
         self._scheduler: Scheduler | None = None
         self.setWindowTitle(f"{APP_NAME} v{__version__}")
-        self.resize(1080, 800)
+        # 尺寸按屏幕可用区域收口。别的机器可能是 1366x768、或者开了
+        # 150% 缩放（逻辑分辨率只剩 1280x640），1080x800 会超出屏幕；
+        # 一超出 Qt 就把内容按最小尺寸压扁，卡片只剩一条标题。
+        try:
+            scr = QApplication.primaryScreen().availableGeometry()
+            self.resize(min(1180, max(720, scr.width() - 60)),
+                        min(860, max(560, scr.height() - 80)))
+        except Exception:
+            self.resize(1080, 800)
         self._build()
         self._start_scheduler()
 
@@ -1434,9 +1442,14 @@ class MainWindow(QMainWindow):
         self.lib_page = LibraryPage(self)
         self.stack = QStackedWidget()
         self.stack.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        # 录制页和定时页内容多、行高固定，窗口矮的时候不能让它压缩，
+        # 套一层滚动区：宁可出滚动条，也不要把卡片压成一条标题。
+        # 观看页和录像页主体是视频，本身能伸缩，不加滚动区。
         for w in (self.send_page, self.view_page,
                   self.schedule_page, self.lib_page):
-            self.stack.addWidget(w)
+            self.stack.addWidget(self._scroll_host(w)
+                                 if w in (self.send_page, self.schedule_page)
+                                 else w)
         center.addWidget(self.stack, 1)
         self.console = Console()
         center.addWidget(self.console)
@@ -1459,6 +1472,18 @@ class MainWindow(QMainWindow):
         self._apply_config_to_ui()
 
     # ------------------------------------------------------------------ #
+    @staticmethod
+    def _scroll_host(w: QWidget) -> QScrollArea:
+        """把页面套进无边框滚动区，内容不会被压扁，矮屏幕只出滚动条。"""
+        sa = QScrollArea()
+        sa.setWidgetResizable(True)
+        sa.setFrameShape(QFrame.NoFrame)
+        sa.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        sa.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        sa.viewport().setAutoFillBackground(False)
+        sa.setWidget(w)
+        return sa
+
     def _set_page(self, idx: int) -> None:
         idx = max(0, min(idx, self.stack.count() - 1))
         self.stack.setCurrentIndex(idx)
