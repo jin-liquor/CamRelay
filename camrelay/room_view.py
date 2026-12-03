@@ -15,7 +15,7 @@ from PyQt5.QtCore import Qt, QTimer, pyqtSignal
 from PyQt5.QtGui import QFont
 from PyQt5.QtWidgets import (
     QCheckBox, QGridLayout, QHBoxLayout, QLabel, QLineEdit, QListWidget,
-    QListWidgetItem, QPushButton, QVBoxLayout, QWidget,
+    QListWidgetItem, QPushButton, QSizePolicy, QVBoxLayout, QWidget,
 )
 
 from .credentials import camcode_to_path, save_config
@@ -160,6 +160,8 @@ class RoomTile(QWidget):
         super().mousePressEvent(event)
 
     def set_muted(self, muted: bool):
+        # 不要 blockSignals：外层要跟着这个状态刷新音频。
+        # 用 QSignalBlocker 只挡"程序改 UI 引发的重复回调"，但仍要手动同步一次。
         self.btn_mute.blockSignals(True)
         self.btn_mute.setChecked(muted)
         self.btn_mute.setText("🔇" if muted else "🔊")
@@ -196,6 +198,9 @@ class RoomView(QWidget):
         self._player_specs: dict[str, tuple[str, int, int, bool]] = {}
         self._player_token_seq = 0
         self._muted_members: set[str] = set()
+        # 已判定连不上的成员 -> 当时用的 spec。spec 变了（对方开推了）才重试，
+        # 否则每轮心跳都重建播放器，就成了满屏 404 刷日志。
+        self._player_failed: dict[str, tuple[str, int, int]] = {}
         self._room_recorders: dict[str, RoomStreamRecorder] = {}
         self._room_record_specs: dict[str, str] = {}
         self._room_record_paths: dict[str, Path] = {}
@@ -286,18 +291,6 @@ class RoomView(QWidget):
         record_row.addWidget(self.chk_room_record)
         record_row.addWidget(self.lb_record, 1)
         form.body.addLayout(record_row)
-        push_row = QHBoxLayout()
-        self.chk_room_push = QCheckBox("开启推流（让房间其他人看到我）")
-        self.chk_room_push.setToolTip(
-            "进入聊天室默认不推流。勾选后开始把摄像头推到云端，"
-            "房间里的其他成员才能看到你。切走页面会自动停止推流。")
-        self.chk_room_push.toggled.connect(self._sync_room_push)
-        self.lb_push = QLabel("未推流")
-        self.lb_push.setObjectName("subtle")
-        self.lb_push.setWordWrap(True)
-        push_row.addWidget(self.chk_room_push)
-        push_row.addWidget(self.lb_push, 1)
-        form.body.addLayout(push_row)
         form.setVisible(False)
         self.btn_settings = QPushButton("设置")
         self.btn_settings.setCheckable(True)
@@ -327,6 +320,14 @@ class RoomView(QWidget):
         self.chk_mute = QCheckBox("全局静音")
         self.chk_mute.setToolTip("关闭所有聊天室声音")
         self.chk_mute.toggled.connect(self._sync_players)
+        # 推流开关放在最显眼的位置：用户一进聊天室就该看到"我现在没在推流"。
+        self.chk_room_push = QCheckBox("开启推流")
+        self.chk_room_push.setToolTip(
+            "进入聊天室默认不推流。勾选后开始把摄像头推到云端，"
+            "房间里的其他成员才能看到你。切走页面会自动停止推流。")
+        self.chk_room_push.toggled.connect(self._sync_room_push)
+        self.lb_push = QLabel("未推流")
+        self.lb_push.setObjectName("subtle")
         self.lb_notice = QLabel("")
         self.lb_notice.setObjectName("subtle")
         info_row.setSpacing(4)
@@ -335,6 +336,8 @@ class RoomView(QWidget):
         info_row.addWidget(self.btn_copy)
         info_row.addWidget(self.btn_refresh_code)
         info_row.addWidget(self.btn_leave)
+        info_row.addWidget(self.chk_room_push)
+        info_row.addWidget(self.lb_push)
         info_row.addWidget(self.btn_settings)
         info_row.addWidget(self.chk_mute)
         info_row.addWidget(self.lb_notice, 1)
@@ -343,23 +346,54 @@ class RoomView(QWidget):
         outer.addWidget(form)
 
         body = QHBoxLayout()
+        body.setSpacing(8)
         self.grid = QGridLayout()
         self.grid.setSpacing(8)
         grid_host = QWidget()
         grid_host.setLayout(self.grid)
+        grid_host.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         body.addWidget(grid_host, 1)
-        side = Card("成员列表")
-        side.setMinimumWidth(210)
-        side.setMaximumWidth(250)
+
+        # 成员列表可折叠：默认展开，点标题右侧按钮收起，把宽度让给画面。
+        self.side_card = Card("成员列表")
+        self.side_card.setMinimumWidth(200)
+        self.side_card.setMaximumWidth(260)
         self.member_list = QListWidget()
         self.member_list.setAlternatingRowColors(True)
-        side.body.addWidget(self.member_list)
-        body.addWidget(side)
+        self.side_card.body.addWidget(self.member_list)
+        self.btn_side_toggle = QPushButton("收起")
+        self.btn_side_toggle.setObjectName("compact")
+        self.btn_side_toggle.setToolTip("收起/展开成员列表，把空间让给画面")
+        self.btn_side_toggle.clicked.connect(self._toggle_side)
+        self.side_card.head_widget(self.btn_side_toggle)
+        body.addWidget(self.side_card)
         outer.addLayout(body, 1)
+
+    def _toggle_side(self):
+        """收起/展开成员列表，把横向空间让给画面。"""
+        # 用独立状态位而不是 isVisible()：控件未 show 时 isVisible() 恒为 False，
+        # 用它判断会导致第一次点击就反向。
+        self._side_collapsed = not getattr(self, "_side_collapsed", False)
+        collapsed = self._side_collapsed
+        self.member_list.setVisible(not collapsed)
+        self.btn_side_toggle.setText("展开" if collapsed else "收起")
+        if collapsed:
+            self.side_card.setMinimumWidth(90)
+            self.side_card.setMaximumWidth(120)
+        else:
+            self.side_card.setMinimumWidth(200)
+            self.side_card.setMaximumWidth(260)
 
     def showEvent(self, event):
         super().showEvent(event)
         self._update_stream_from_camcode()
+        # 聊天室的画面优先：进来就把底部日志收起来，需要时点「展开」。
+        console = getattr(self.app, "console", None)
+        if console is not None and not getattr(console, "_folded", True):
+            try:
+                console.toggle_fold()
+            except Exception:
+                pass
         if self._client is None:
             QTimer.singleShot(0, self.ensure_default_room)
         else:
@@ -795,7 +829,10 @@ class RoomView(QWidget):
         tile.set_status(labels.get(state, message or state), state == "playing")
         if state == "error":
             tile.video.clear("连接失败")
-            self._notice(f"成员 {tile.name} 的视频连接失败")
+            # 对方没在推流时不要反复重连刷日志：标记这一路已放弃，
+            # 等成员列表里 read_url 变了（对方真的开始推流）再重启。
+            self._player_failed[member_id] = self._player_specs.get(member_id)
+            self._notice(f"成员 {tile.name} 的视频连接失败（对方可能没在推流）")
 
     def _on_player_log(self, text: str):
         try:
