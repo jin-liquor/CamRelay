@@ -293,6 +293,7 @@ class AppConfig:
     remote_wake: bool = True
     live_limit_min: int = 30
     live_auto_stop: bool = True
+    tray_minimize: bool = True      # 点关闭按钮时隐藏到托盘（继续录制）
     extra: dict[str, Any] = field(default_factory=dict)
 
     # --- 派生 ------------------------------------------------------------ #

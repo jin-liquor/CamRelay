@@ -9,7 +9,8 @@ import time
 from pathlib import Path
 
 import numpy as np
-from PyQt5.QtCore import (Qt, QTimer, QThread, pyqtSignal, QDateTime, QSize)
+from PyQt5.QtCore import (Qt, QEvent, QTimer, QThread, pyqtSignal,
+                          QDateTime, QSize)
 from PyQt5.QtGui import QFont, QIcon, QColor, QPalette
 from PyQt5.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QGridLayout,
@@ -17,9 +18,10 @@ from PyQt5.QtWidgets import (
     QMessageBox, QGroupBox, QComboBox, QSpinBox, QCheckBox, QSplitter,
     QListWidget, QListWidgetItem, QFrame, QDialog, QDialogButtonBox, QScrollArea,
     QFormLayout, QProgressBar, QStackedWidget, QButtonGroup, QSizePolicy,
+    QSystemTrayIcon, QMenu, QAction,
 )
 
-from . import APP_NAME, __version__, theme
+from . import APP_NAME, __version__, camwho, theme
 from .credentials import (
     AppConfig, ServerCred, load_config, save_config,
     decode_server_key, encode_server_key, new_camcode,
@@ -125,6 +127,64 @@ class ServerKeyDialog(QDialog):
 # --------------------------------------------------------------------------- #
 # 发送端页
 # --------------------------------------------------------------------------- #
+class ReleaseDialog(QDialog):
+    """勾选要结束的摄像头占用者。
+
+    默认只勾「本程序遗留的 ffmpeg」和「专用相机程序」——结束它们最多丢一段
+    没保存的录像；其他程序（QQ / 微信 / 浏览器 / 会议软件）默认不勾，必须由
+    用户自己确认，避免误杀正在用的东西。
+    """
+
+    def __init__(self, targets: list[dict], parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("解除摄像头占用")
+        self.setMinimumWidth(560)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(16, 14, 16, 12)
+        lay.setSpacing(10)
+        tip = QLabel(
+            "下面这些程序正在使用摄像头。默认只勾选安全的项；\n"
+            "其余程序可能正被你使用，结束会丢失未保存的内容，请自行确认。")
+        tip.setObjectName("muted")
+        tip.setWordWrap(True)
+        lay.addWidget(tip)
+        self.list = QListWidget()
+        self.list.setMinimumHeight(190)
+        for t in targets:
+            it = QListWidgetItem(
+                f"{t['name']}（PID {t['pid']}）— {t['reason']}")
+            it.setFlags(it.flags() | Qt.ItemIsUserCheckable)
+            it.setCheckState(Qt.Checked if t.get("safe") else Qt.Unchecked)
+            it.setData(Qt.UserRole, int(t["pid"]))
+            self.list.addItem(it)
+        lay.addWidget(self.list)
+        self.lb_count = QLabel("")
+        self.lb_count.setObjectName("subtle")
+        lay.addWidget(self.lb_count)
+        bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        bb.button(QDialogButtonBox.Ok).setText("结束选中")
+        bb.button(QDialogButtonBox.Cancel).setText("取消")
+        bb.accepted.connect(self.accept)
+        bb.rejected.connect(self.reject)
+        lay.addWidget(bb)
+        self.list.itemChanged.connect(self._update_count)
+        self._update_count()
+
+    def _update_count(self, *_a) -> None:
+        self.lb_count.setText(f"已勾选 {len(self.pids())} 个")
+
+    def pids(self) -> list[int]:
+        out = []
+        for i in range(self.list.count()):
+            it = self.list.item(i)
+            if it.checkState() == Qt.Checked:
+                try:
+                    out.append(int(it.data(Qt.UserRole)))
+                except Exception:
+                    continue
+        return out
+
+
 class SendPage(QWidget):
     log_signal = pyqtSignal(str)
     # Recorder 的回调发生在后台线程（没有 Qt 事件循环），
@@ -199,7 +259,7 @@ class SendPage(QWidget):
         # 不会出现左边比右边高半行、卡片下缘参差不齐的情况。
         grid = QGridLayout()
         grid.setHorizontalSpacing(12)
-        grid.setVerticalSpacing(12)
+        grid.setVerticalSpacing(10)
         grid.setColumnStretch(0, 1)
         grid.setColumnStretch(1, 1)
         outer.addLayout(grid, 1)
@@ -209,6 +269,11 @@ class SendPage(QWidget):
         btn_scan = QPushButton("刷新设备")
         btn_scan.clicked.connect(self.scan_devices)
         g_cam.head_widget(btn_scan)
+        btn_free = QPushButton("解除占用")
+        btn_free.setToolTip("结束其他正在使用摄像头的程序（遗留的 ffmpeg、"
+                            "Windows 相机、设置里的相机预览等）")
+        btn_free.clicked.connect(self.release_camera)
+        g_cam.head_widget(btn_free)
         self.cb_video = QComboBox()
         self.cb_video.setEditable(True)
         self.cb_audio = QComboBox()
@@ -395,6 +460,66 @@ class SendPage(QWidget):
         self.dot_remote.setStyleSheet(f"font-size:12px;color:{col}")
 
     # ------------------------------------------------------------------ #
+    def _own_pids(self) -> set[int]:
+        """本程序自己占着相机的进程（正在录制的那只 ffmpeg）。"""
+        mine: set[int] = set()
+        try:
+            p = getattr(self.recorder, "_proc", None)
+            if p is not None and p.poll() is None:
+                mine.add(p.pid)
+        except Exception:
+            pass
+        return mine
+
+    def release_camera(self) -> None:
+        """主动解除摄像头占用。
+
+        安全前提（照做别改）：
+        * 只结束**用户逐个勾选**的进程，绝不按名字批量杀；
+        * 候选里默认只勾本程序遗留的 ffmpeg 与专用相机程序；
+        * 真正动手前 camwho.release_pids 还会再复核一遍：系统关键进程、
+          不属于当前用户的进程、以及本程序自己的进程一律跳过；
+        * 结束后复查，仍被占用就把原因写进日志，不反复尝试。
+        """
+        mine = self._own_pids()
+        try:
+            targets = camwho.holder_targets(mine)
+        except Exception as exc:
+            QMessageBox.warning(self, "解除占用", f"检测失败：{exc}")
+            return
+        if not targets:
+            QMessageBox.information(
+                self, "解除占用",
+                "没有检测到其他程序占用摄像头。\n\n"
+                "如果仍然打不开，把 USB 拔插一次最有效。")
+            return
+        dlg = ReleaseDialog(targets, self)
+        if dlg.exec_() != QDialog.Accepted:
+            return
+        pids = dlg.pids()
+        if not pids:
+            return
+        r = camwho.release_pids(pids, mine)
+        if r["killed"]:
+            self._append_log("[camera] 已结束：" + "、".join(r["killed"]))
+        if r["skipped"]:
+            self._append_log("[camera] 跳过（不安全）：" + "、".join(r["skipped"]))
+        if r["failed"]:
+            self._append_log("[camera] 结束失败（可能权限不足）："
+                             + "、".join(r["failed"]))
+        # 复查一下到底放开没有，别只报"已结束"就当成功
+        def _verify() -> None:
+            try:
+                still = camwho.holder_targets(self._own_pids())
+            except Exception:
+                still = []
+            if still:
+                self._append_log("[camera] 摄像头仍被占用：" + camwho.describe())
+            else:
+                self._append_log("[camera] 摄像头已释放，可以重新开始录制")
+            self.scan_devices()
+        QTimer.singleShot(700, _verify)
+
     def _pick_dir(self) -> None:
         d = QFileDialog.getExistingDirectory(self, "选择录制保存目录",
                                              self.ed_dir.text() or str(Path.home()))
@@ -1427,6 +1552,10 @@ class MainWindow(QMainWindow):
         self.nav_group.buttonClicked.connect(
             lambda b: self._set_page(self.nav_group.id(b)))
         sl.addStretch(1)
+        self.chk_tray = QCheckBox("最小化到托盘")
+        self.chk_tray.setToolTip("点窗口的关闭按钮时隐藏到托盘，录制继续进行")
+        sl.addWidget(self.chk_tray)
+        sl.addSpacing(6)
         self.lb_side = QLabel("")
         self.lb_side.setObjectName("subtle")
         self.lb_side.setWordWrap(True)
@@ -1463,6 +1592,7 @@ class MainWindow(QMainWindow):
         self._refresh_server_label()
         self._refresh_theme_button()
         theme.apply_titlebar(self)
+        self._init_tray()
 
         self._clock = QTimer(self)
         self._clock.timeout.connect(self._tick)
@@ -1496,6 +1626,86 @@ class MainWindow(QMainWindow):
         if idx == 3:
             self.lib_page.set_dir(self.send_page.ed_dir.text()
                                   or self.cfg.record_dir)
+
+    # ---------------------------- 托盘 ---------------------------- #
+    def _init_tray(self) -> None:
+        """系统托盘：关闭窗口不退出，录制继续跑。"""
+        self.tray: QSystemTrayIcon | None = None
+        self._quitting = False
+        self._tray_tip_shown = False
+        if not QSystemTrayIcon.isSystemTrayAvailable():
+            self.chk_tray.setEnabled(False)
+            self.chk_tray.setToolTip("这台机器的通知区域不可用")
+            return
+        icon = QApplication.windowIcon()
+        if icon.isNull():
+            try:
+                from . import appicon
+                icon = appicon.icon()
+            except Exception:
+                icon = self.style().standardIcon(self.style().SP_ComputerIcon)
+        tray = QSystemTrayIcon(icon, self)
+        tray.setToolTip(f"{APP_NAME} v{__version__}")
+        menu = QMenu(self)
+        act_show = QAction("打开主窗口", self)
+        act_show.triggered.connect(self._show_from_tray)
+        act_start = QAction("开始录制", self)
+        act_start.triggered.connect(self._tray_start)
+        act_stop = QAction("停止录制", self)
+        act_stop.triggered.connect(self._tray_stop)
+        act_quit = QAction("退出", self)
+        act_quit.triggered.connect(self._quit_app)
+        for a in (act_show, act_start, act_stop):
+            menu.addAction(a)
+        menu.addSeparator()
+        menu.addAction(act_quit)
+        tray.setContextMenu(menu)
+        tray.activated.connect(self._tray_activated)
+        tray.show()
+        self.tray = tray
+
+    def _tray_activated(self, reason) -> None:
+        if reason in (QSystemTrayIcon.Trigger, QSystemTrayIcon.DoubleClick):
+            self._show_from_tray()
+
+    def _show_from_tray(self) -> None:
+        self.showNormal()
+        self.raise_()
+        self.activateWindow()
+
+    def _tray_start(self) -> None:
+        self._show_from_tray()
+        self._set_page(0)
+        self.send_page.start(auto=False)
+
+    def _tray_stop(self) -> None:
+        try:
+            self.send_page.stop()
+        except Exception:
+            pass
+
+    def _hide_to_tray(self) -> None:
+        self.hide()
+        if self.tray is not None and not self._tray_tip_shown:
+            self._tray_tip_shown = True
+            self.tray.showMessage(
+                APP_NAME, "已最小化到托盘，录制与远程唤醒继续运行。\n"
+                "右键托盘图标可以停止录制或退出。",
+                QSystemTrayIcon.Information, 4000)
+
+    def _quit_app(self) -> None:
+        self._quitting = True
+        self.close()
+        QApplication.quit()
+
+    def changeEvent(self, ev) -> None:
+        # 最小化（点任务栏的最小化按钮）也收进托盘，免得占着任务栏
+        if (ev.type() == QEvent.WindowStateChange
+                and self.isMinimized()
+                and self.cfg.tray_minimize
+                and self.tray is not None):
+            QTimer.singleShot(0, self._hide_to_tray)
+        super().changeEvent(ev)
 
     def _refresh_theme_button(self) -> None:
         dark = theme.current() == "dark"
@@ -1553,6 +1763,10 @@ class MainWindow(QMainWindow):
         if not sp.ed_dir.text().strip():
             sp.ed_dir.setText(str(Path.home() / "CamRelay" / "recordings"))
         sp._update_disk()
+        try:
+            self.chk_tray.setChecked(bool(cfg.tray_minimize))
+        except Exception:
+            pass
         # 启动就把设备列表填好，别让用户看到两个空下拉框。
         # 放到事件循环启动后执行，避免 ffmpeg -list_devices 拖慢窗口显示。
         QTimer.singleShot(120, sp.scan_devices)
@@ -1627,6 +1841,10 @@ class MainWindow(QMainWindow):
         if bk != cfg.push_bitrate_k:
             cfg.push_bitrate_k = bk
             changed = True
+        tm = self.chk_tray.isChecked()
+        if tm != cfg.tray_minimize:
+            cfg.tray_minimize = tm
+            changed = True
         if changed:
             try:
                 save_config(cfg)
@@ -1634,6 +1852,24 @@ class MainWindow(QMainWindow):
                 pass
 
     def closeEvent(self, ev):
+        # 勾了「最小化到托盘」时，关闭按钮只是藏起来：录制 / 推流 / 远程
+        # 唤醒照常跑；真要退出走托盘菜单的「退出」。
+        if (not self._quitting and self.cfg.tray_minimize
+                and self.tray is not None):
+            ev.ignore()
+            self._hide_to_tray()
+            return
+        # 先把窗口收掉再收尾：ffmpeg 正常退出要 3 秒左右（两路编码要
+        # flush），窗口干等着会像卡死。视觉上立刻消失，收尾在背后做完。
+        self.hide()
+        QApplication.processEvents()
+        self._cleanup_all()
+        super().closeEvent(ev)
+        # setQuitOnLastWindowClosed(False) 之后必须自己收尾
+        QTimer.singleShot(0, QApplication.quit)
+
+    def _cleanup_all(self) -> None:
+        """退出收尾：停线程、停进程，最后再兜一次底把摄像头放开。"""
         if self._scheduler:
             self._scheduler.stop()
         try:
@@ -1645,8 +1881,21 @@ class MainWindow(QMainWindow):
                 page.stop()
             except Exception:
                 pass
+        # 上面 stop() 若有 ffmpeg 赖着不走（wait 超时），设备会被孤儿进程
+        # 攥住：下次启动就是 Could not run graph。这里只清本程序自己拉起的
+        # ffmpeg，别人的一律不碰。
+        try:
+            killed = camwho.kill_our_ffmpeg()
+            if killed:
+                self.console.append("app", f"已清理残留 ffmpeg：{killed}")
+        except Exception:
+            pass
         try:
             save_config(self.cfg)
         except OSError:
             pass
-        super().closeEvent(ev)
+        try:
+            if self.tray is not None:
+                self.tray.hide()
+        except Exception:
+            pass

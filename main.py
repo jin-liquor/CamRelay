@@ -76,12 +76,23 @@ def main() -> int:
 
     app = QApplication(sys.argv)
     app.setApplicationName("CamRelay")
+    # 关掉「最后一个窗口关了就退出」：勾了最小化到托盘时窗口是隐藏的，
+    # 退出统一走托盘菜单，路径只有一条，不会出现"窗口没了进程还活着"。
+    app.setQuitOnLastWindowClosed(False)
     app.setFont(QFont("Microsoft YaHei UI", 9))
     _apply_theme(app)
     # 窗口/任务栏图标：运行时现画，源码运行与打包运行一致
     try:
         from camrelay import appicon
         app.setWindowIcon(appicon.icon())
+    except Exception:
+        pass
+
+    # 退出兜底：无论从哪条路退出，都把自己拉起的 ffmpeg 收掉，
+    # 不然摄像头会被孤儿进程攥住。
+    try:
+        from camrelay import camwho
+        app.aboutToQuit.connect(lambda: camwho.kill_our_ffmpeg())
     except Exception:
         pass
 

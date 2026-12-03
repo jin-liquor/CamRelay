@@ -185,12 +185,12 @@ class TriggerWatcher:
                                         name="TriggerWatcher")
         self._thread.start()
 
-    def stop(self, timeout: float = 40.0) -> None:
+    def stop(self, timeout: float = 10.0) -> None:
         """停止轮询。
 
-        长轮询可能正卡在云端 wait=20 的等待里，join 必须等得比它长；
-        若强行把还活着的线程丢下，它会继续 poll 同一条 camcode，
-        把下一条命令"抢走"，表现为点开播没反应。
+        长轮询被切成 ``_CHUNK`` 秒一片（见 ``_loop``），所以这里最多
+        等一片的时间；等太久会拖慢关闭窗口。若线程还活着也不能把它
+        丢下 —— 它会继续 poll 同一条 camcode 把下一条命令"抢走"。
         """
         self._stop.set()
         th = self._thread
@@ -202,10 +202,19 @@ class TriggerWatcher:
             else:
                 self._thread = None
 
+    # 长轮询分片：云端最多压着这么久不回。取 4 秒是为了「点关闭立刻退出」
+    # —— 一片回来就能看到 _stop，不必等满 20 秒。
+    _CHUNK = 4.0
+
     def _loop(self) -> None:
         while not self._stop.is_set():
+            r = None
             try:
-                r = self._client.poll(self.camcode, wait=20.0)
+                # 一片没命令就接着要下一片，攒满一拍才判重连/退避
+                while not self._stop.is_set():
+                    r = self._client.poll(self.camcode, wait=self._CHUNK)
+                    if r is None or r.get("cmd"):
+                        break
             except Exception as exc:          # noqa: BLE001
                 r = None
                 self.on_error(f"轮询异常：{exc}")

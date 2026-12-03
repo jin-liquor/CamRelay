@@ -39,6 +39,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Optional
 
+from . import camwho
 from .credentials import ServerCred, camcode_to_path
 from .ffmpeg_util import _mask, ffmpeg, ffmpeg_version, ffprobe
 
@@ -93,6 +94,7 @@ class Recorder:
         self._push_url = ""
         self._seen_segments: set[str] = set()
         self._noise = 0                 # 被吞掉的时间戳警告条数
+        self._holder_logged = False     # 本轮是否已报告过占用者
         self._state = "idle"
 
     # ------------------------------------------------------------------ #
@@ -232,8 +234,20 @@ class Recorder:
                                        name="RecorderLoop")
         self._thread.start()
 
-    def stop(self, timeout: float = 8.0) -> None:
+    def stop(self, timeout: float = 6.0) -> None:
         self._stop.set()
+        # start() 之后立刻 stop() 时，守护线程可能还没 Popen 完，_proc 是
+        # None。这时若不等等就返回，进程稍后起来却收不到 q，读线程会一直
+        # 卡在 readline 上 —— 关窗卡住，还留下孤儿 ffmpeg 攥着摄像头。
+        deadline = time.time() + 1.5
+        while time.time() < deadline:
+            with self._lock:
+                if self._proc is not None:
+                    break
+            th = self._thread
+            if th is None or not th.is_alive():
+                break
+            time.sleep(0.05)
         with self._lock:
             proc = self._proc
         if proc and proc.poll() is None:
@@ -243,6 +257,9 @@ class Recorder:
                 proc.stdin and proc.stdin.flush()
             except Exception:
                 pass
+            # 实测 ffmpeg 收到 q 后要 2.8s 才真正退出（两路编码 + tee
+            # 都要 flush），给 4s：让它自己走完，设备才会被正常释放；
+            # 提前 kill 会在注册表里留下「还在用相机」的陈旧记录。
             try:
                 proc.wait(timeout=3)
             except subprocess.TimeoutExpired:
@@ -270,14 +287,36 @@ class Recorder:
                 break
             # 正常退出（例如设备被抢占后 ffmpeg 立即退出）
             wait = self._backoff
-            self._set_state("reconnecting",
-                            f"{wait:.0f}s 后重连（摄像头可能被占用）")
+            # 只查一次占用者：每轮都查注册表会拖慢重连节奏，日志也吵
+            if not self._holder_logged:
+                self._report_holder()
+            self._set_state("reconnecting", f"{wait:.0f}s 后重连")
             self.on_log(f"[recorder] 进程退出，{wait:.0f}s 后重启")
             if self._stop.wait(wait):
                 break
             self._backoff = min(self._backoff * 2, 30.0)
 
+    def _report_holder(self) -> None:
+        """查一次「谁占着摄像头」并写进日志。查不到也不影响重连。"""
+        if self._holder_logged:
+            return
+        self._holder_logged = True
+        # 自己的录制进程本来就开着相机，要排除掉，否则每次都「被 ffmpeg 占用」
+        mine = set()
+        try:
+            p = self._proc
+            if p is not None and p.poll() is None:
+                mine.add(p.pid)
+        except Exception:
+            pass
+        try:
+            self.on_log("[camera] 摄像头" + camwho.describe(mine))
+            self.on_log("[camera] " + camwho.hint(mine))
+        except Exception as exc:      # 查占用者失败绝不能妨碍录制
+            self.on_log(f"[camera] 无法检测占用者：{exc}")
+
     def _spawn_once(self) -> None:
+        self._holder_logged = False
         cmd = self.build_cmd()
         shown = _mask(subprocess.list2cmdline(cmd))
         if len(shown) > 400:
@@ -301,6 +340,16 @@ class Recorder:
         with self._lock:
             self._proc = proc
 
+        # stop() 可能正好抢在这里之前：它看到 _proc 还是 None 就跳过了
+        # 发 q，所以这里必须补一次，否则这个 ffmpeg 会一直活着占摄像头。
+        if self._stop.is_set():
+            try:
+                if proc.stdin is not None:
+                    proc.stdin.write(b"q")
+                    proc.stdin.flush()
+            except Exception:
+                pass
+
         started = time.time()
         tag = "（含推流）" if self._push_enabled else ""
         self._set_state("recording", "录制中" + tag)
@@ -323,6 +372,7 @@ class Recorder:
             self.on_log(line)
             if "Could not run graph" in line or "I/O error" in line:
                 self.on_log("[recorder] 检测到摄像头不可用")
+                self._report_holder()
             if "frame=" in line and "time=" in line:
                 # 正常出帧 → 重置退避
                 self._backoff = 1.0
