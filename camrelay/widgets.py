@@ -55,10 +55,9 @@ class Card(QFrame):
 
     def head_widget(self, w):
         if self.head is not None:
-            # 头里的按钮统一高度，否则有按钮的卡片标题行会比别的高，
-            # 并排时看起来参差不齐。
+            # Keep enough height for the shared button padding and border.
             if isinstance(w, QPushButton):
-                w.setFixedHeight(24)
+                w.setMinimumHeight(32)
             self.head.insertWidget(self.head.count() - 1, w)
         return w
 

@@ -261,6 +261,7 @@ QPushButton {{
     padding: 6px 14px;
 }}
 QPushButton:hover {{ background: {c['btn.hover']}; }}
+QPushButton#compact {{ padding: 4px 8px; }}
 QPushButton:pressed {{ background: {c['canvas.inset']}; }}
 QPushButton:disabled {{
     color: {c['fg.subtle']};
