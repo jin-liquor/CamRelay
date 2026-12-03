@@ -1,18 +1,25 @@
 """聊天室 MVP 房间页：成员名册、有限路数宫格和独立播放器。"""
 from __future__ import annotations
 
+import os
+import re
+import subprocess
 import threading
 import uuid
+from datetime import datetime
+from pathlib import Path
 from typing import Any
 
 import numpy as np
 from PyQt5.QtCore import Qt, QTimer, pyqtSignal
 from PyQt5.QtGui import QFont
 from PyQt5.QtWidgets import (
-    QGridLayout, QHBoxLayout, QLabel, QLineEdit, QListWidget,
-    QListWidgetItem, QPushButton, QSpinBox, QVBoxLayout, QWidget,
+    QCheckBox, QGridLayout, QHBoxLayout, QLabel, QLineEdit, QListWidget,
+    QListWidgetItem, QPushButton, QVBoxLayout, QWidget,
 )
 
+from .credentials import camcode_to_path, save_config
+from .ffmpeg_util import ffmpeg
 from .player import Player
 from .room_client import RoomAPIError, RoomClient
 from .video_widget import VideoWidget
@@ -23,8 +30,48 @@ from . import theme
 MAX_DECODE_PLAYERS = 4
 
 
+class RoomStreamRecorder:
+    """把聊天室收到的单路音画流原样保存为 TS。"""
+
+    def __init__(self, url: str, output: Path):
+        self.url = url
+        self.output = output
+        self.process: subprocess.Popen | None = None
+
+    def start(self) -> None:
+        self.output.parent.mkdir(parents=True, exist_ok=True)
+        self.process = subprocess.Popen(
+            [ffmpeg(), "-hide_banner", "-loglevel", "error", "-nostdin",
+             "-i", self.url, "-map", "0:v?", "-map", "0:a?", "-c", "copy",
+             "-f", "mpegts", str(self.output)],
+            stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+
+    def stop(self) -> None:
+        process = self.process
+        self.process = None
+        if process is None:
+            return
+        try:
+            if process.stdin:
+                process.stdin.write(b"q\\n")
+                process.stdin.flush()
+        except (BrokenPipeError, OSError):
+            pass
+        try:
+            process.wait(timeout=4)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            try:
+                process.wait(timeout=2)
+            except OSError:
+                pass
+
+
 class RoomTile(QWidget):
     clicked = pyqtSignal(str)
+    mute_toggled = pyqtSignal(str, bool)
 
     def __init__(self, member_id: str, name: str, parent=None):
         super().__init__(parent)
@@ -37,9 +84,16 @@ class RoomTile(QWidget):
         self.status = QLabel("等待订阅")
         self.status.setObjectName("subtle")
         self.status.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self.btn_mute = QPushButton("🔊")
+        self.btn_mute.setCheckable(True)
+        self.btn_mute.setFixedSize(30, 26)
+        self.btn_mute.setToolTip("静音此路")
+        self.btn_mute.toggled.connect(
+            lambda checked: self.mute_toggled.emit(self.member_id, checked))
         head = QHBoxLayout()
         head.setContentsMargins(6, 4, 6, 4)
         head.addWidget(self.title, 1)
+        head.addWidget(self.btn_mute)
         head.addWidget(self.status)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(1, 1, 1, 1)
@@ -55,6 +109,13 @@ class RoomTile(QWidget):
         if event.button() == Qt.LeftButton:
             self.clicked.emit(self.member_id)
         super().mousePressEvent(event)
+
+    def set_muted(self, muted: bool):
+        self.btn_mute.blockSignals(True)
+        self.btn_mute.setChecked(muted)
+        self.btn_mute.setText("🔇" if muted else "🔊")
+        self.btn_mute.setToolTip("取消此路静音" if muted else "静音此路")
+        self.btn_mute.blockSignals(False)
 
     def set_status(self, text: str, good: bool = False):
         self.status.setText(text)
@@ -83,15 +144,31 @@ class RoomView(QWidget):
         self._tiles: dict[str, RoomTile] = {}
         self._players: dict[str, Player] = {}
         self._player_tokens: dict[str, int] = {}
-        self._player_specs: dict[str, tuple[str, int, int]] = {}
+        self._player_specs: dict[str, tuple[str, int, int, bool]] = {}
         self._player_token_seq = 0
+        self._muted_members: set[str] = set()
+        self._room_recorders: dict[str, RoomStreamRecorder] = {}
+        self._room_record_specs: dict[str, str] = {}
+        self._room_record_paths: dict[str, Path] = {}
         self._selected = ""
-        self._device_id = self.app.cfg.extra.get("room_device_id", "")
+        self._self_member_id = ""
+        self._default_room = False
+        self._stream_touched = False
+        extra = self.app.cfg.extra
+        self._device_id = extra.get("room_device_id", "")
         if not self._device_id:
             self._device_id = "d_" + uuid.uuid4().hex
-            self.app.cfg.extra["room_device_id"] = self._device_id
+            extra["room_device_id"] = self._device_id
             try:
-                from .credentials import save_config
+                save_config(self.app.cfg)
+            except Exception:
+                pass
+        self._member_name = str(extra.get("room_member_name", "")).strip()
+        if not self._member_name or len(self._member_name) != 6 or not self._member_name.isdigit():
+            import secrets
+            self._member_name = "".join(secrets.choice("0123456789") for _ in range(6))
+            extra["room_member_name"] = self._member_name
+            try:
                 save_config(self.app.cfg)
             except Exception:
                 pass
@@ -99,6 +176,9 @@ class RoomView(QWidget):
         self._heartbeat_timer = QTimer(self)
         self._heartbeat_timer.setInterval(20_000)
         self._heartbeat_timer.timeout.connect(self._heartbeat)
+        self._record_status_timer = QTimer(self)
+        self._record_status_timer.setInterval(2_000)
+        self._record_status_timer.timeout.connect(self._update_room_record_status)
         self._build()
         self.result.connect(self._on_result)
         self.frame.connect(self._on_frame)
@@ -110,37 +190,51 @@ class RoomView(QWidget):
         outer.setContentsMargins(20, 16, 20, 14)
         outer.setSpacing(12)
 
-        form = Card("创建或加入房间")
+        form = Card("聊天室")
         row1 = QHBoxLayout()
-        self.ed_room_name = QLineEdit()
-        self.ed_room_name.setPlaceholderText("房间名，例如：客厅")
-        self.ed_member_name = QLineEdit()
+        self.ed_member_name = QLineEdit(self._member_name)
         self.ed_member_name.setPlaceholderText("成员名")
+        self.ed_member_name.setMaxLength(24)
+        self.btn_member_name = QPushButton("换一个")
+        self.btn_member_name.setFixedWidth(72)
+        self.btn_member_name.clicked.connect(self.regenerate_member_name)
         self.ed_stream = QLineEdit()
-        self.ed_stream.setPlaceholderText("自己的推流 path（可空）")
-        row1.addWidget(self.ed_room_name, 2)
-        row1.addWidget(self.ed_member_name, 2)
-        row1.addWidget(self.ed_stream, 3)
+        self.ed_stream.setPlaceholderText("我的流标识")
+        self.ed_stream.setToolTip("留空则其他人看不到你的画面")
+        self.ed_stream.textEdited.connect(self._stream_edited)
+        self.lb_stream_hint = QLabel("自动填好，一般不用改；留空则其他人看不到你的画面")
+        self.lb_stream_hint.setObjectName("subtle")
+        self.lb_stream_hint.setWordWrap(True)
+        row1.addWidget(QLabel("成员名"))
+        row1.addWidget(self.ed_member_name, 1)
+        row1.addWidget(self.btn_member_name)
         form.body.addLayout(row1)
+        form.body.addWidget(QLabel("我的流标识（自动填好，一般不用改）"))
+        form.body.addWidget(self.ed_stream)
+        form.body.addWidget(self.lb_stream_hint)
         row2 = QHBoxLayout()
-        self.sp_max = QSpinBox()
-        self.sp_max.setRange(2, 8)
-        self.sp_max.setValue(4)
-        self.sp_max.setPrefix("人数上限 ")
         self.ed_code = QLineEdit()
-        self.ed_code.setPlaceholderText("加入时输入 6 位房间码")
+        self.ed_code.setPlaceholderText("输入别人的 6 位房间码")
         self.ed_code.setMaxLength(6)
         self.ed_code.setFont(QFont("Consolas", 11))
-        self.btn_create = QPushButton("创建房间")
-        self.btn_create.setObjectName("primary")
         self.btn_join = QPushButton("确认并加入")
-        self.btn_create.clicked.connect(self.create_room)
+        self.btn_join.setObjectName("primary")
         self.btn_join.clicked.connect(self.join_room)
-        row2.addWidget(self.sp_max)
+        row2.addWidget(QLabel("加入房间"))
         row2.addWidget(self.ed_code, 1)
-        row2.addWidget(self.btn_create)
         row2.addWidget(self.btn_join)
         form.body.addLayout(row2)
+        record_row = QHBoxLayout()
+        self.chk_room_record = QCheckBox("录制聊天室音画")
+        self.chk_room_record.setChecked(True)
+        self.chk_room_record.setToolTip("进入房间后，把每一路收到的画面和声音保存为本机 TS")
+        self.chk_room_record.toggled.connect(self._sync_room_recording)
+        self.lb_record = QLabel("未加入房间")
+        self.lb_record.setObjectName("subtle")
+        self.lb_record.setWordWrap(True)
+        record_row.addWidget(self.chk_room_record)
+        record_row.addWidget(self.lb_record, 1)
+        form.body.addLayout(record_row)
         outer.addWidget(form)
 
         info = Card()
@@ -152,15 +246,23 @@ class RoomView(QWidget):
         self.lb_code.setStyleSheet(f"color:{theme.color('accent.fg')}")
         self.btn_copy = QPushButton("复制房间码")
         self.btn_copy.clicked.connect(self.copy_code)
+        self.btn_refresh_code = QPushButton("刷新房间码")
+        self.btn_refresh_code.clicked.connect(self.refresh_default_room)
         self.btn_leave = QPushButton("退出房间")
         self.btn_leave.clicked.connect(self.leave_room)
         self.btn_leave.setEnabled(False)
+        self.btn_refresh_code.setEnabled(False)
+        self.chk_mute = QCheckBox("全局静音")
+        self.chk_mute.setToolTip("关闭所有聊天室声音")
+        self.chk_mute.toggled.connect(self._sync_players)
         self.lb_notice = QLabel("")
         self.lb_notice.setObjectName("subtle")
         info_row.addWidget(self.lb_room)
         info_row.addWidget(self.lb_code)
         info_row.addWidget(self.btn_copy)
+        info_row.addWidget(self.btn_refresh_code)
         info_row.addWidget(self.btn_leave)
+        info_row.addWidget(self.chk_mute)
         info_row.addWidget(self.lb_notice, 1)
         info.body.addLayout(info_row)
         outer.addWidget(info)
@@ -179,6 +281,12 @@ class RoomView(QWidget):
         body.addWidget(side)
         outer.addLayout(body, 1)
 
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._update_stream_from_camcode()
+        if self._client is None:
+            QTimer.singleShot(0, self.ensure_default_room)
+
     def _base_url(self) -> str:
         cred = self.app.cfg.cred()
         return cred.control_base() if cred else ""
@@ -188,6 +296,37 @@ class RoomView(QWidget):
         if not base:
             raise RoomAPIError("invalid_request", "请先在顶部配置服务器密钥")
         return RoomClient(base, timeout=8, retries=1)
+
+    def _save_extra(self, key: str, value: str) -> None:
+        self.app.cfg.extra[key] = value
+        try:
+            save_config(self.app.cfg)
+        except Exception:
+            pass
+
+    def _update_stream_from_camcode(self) -> None:
+        if self._stream_touched:
+            return
+        code = ""
+        try:
+            code = self.app.send_page.ed_cam.text().strip()
+        except Exception:
+            code = self.app.cfg.camcode.strip()
+        try:
+            path = camcode_to_path(code) if code else ""
+        except ValueError:
+            path = ""
+        if self.ed_stream.text() != path:
+            self.ed_stream.setText(path)
+
+    def _stream_edited(self, _text: str) -> None:
+        self._stream_touched = True
+
+    def regenerate_member_name(self) -> None:
+        import secrets
+        self._member_name = "".join(secrets.choice("0123456789") for _ in range(6))
+        self.ed_member_name.setText(self._member_name)
+        self._save_extra("room_member_name", self._member_name)
 
     def _start_request(self, action: str, fn):
         generation = self._generation
@@ -200,29 +339,49 @@ class RoomView(QWidget):
                 self.result.emit(generation, action, exc)
         threading.Thread(target=run, daemon=True, name=f"Room-{action}").start()
 
-    def create_room(self):
-        name = self.ed_room_name.text().strip()
-        member = self.ed_member_name.text().strip() or "我的设备"
-        stream = self.ed_stream.text().strip()
-        if not name:
-            self._notice("请填写房间名")
+    def _room_member_args(self) -> tuple[str, str]:
+        member = self.ed_member_name.text().strip() or self._member_name
+        self._member_name = member
+        self._save_extra("room_member_name", member)
+        return member, self.ed_stream.text().strip()
+
+    def ensure_default_room(self):
+        if self._client is not None:
             return
-        self._begin_request("正在创建房间…")
+        self._update_stream_from_camcode()
+        member, stream = self._room_member_args()
+        self._begin_request("正在准备我的默认房间…")
         def request():
             client = self._new_client()
-            value = client.create(name, member, stream, self.sp_max.value())
+            token = str(self.app.cfg.extra.get("room_default_token", ""))
+            if token:
+                client.member_token = token
+                try:
+                    return client, client.state()
+                except RoomAPIError as exc:
+                    if exc.code not in ("invalid_token", "room_not_found"):
+                        raise
+                    client.clear_token()
+            value = client.create("我的默认房间", member, stream, 4)
+            self._save_extra("room_default_token", client.member_token)
+            self._save_extra("room_default_code", str(value.get("room_code", "")))
             return client, value
-        self._start_request("create", request)
+        self._start_request("default", request)
 
     def join_room(self):
         code = self.ed_code.text().strip().upper()
-        member = self.ed_member_name.text().strip() or "我的设备"
-        stream = self.ed_stream.text().strip()
         if len(code) != 6:
             self._notice("请输入 6 位房间码")
             return
+        member, stream = self._room_member_args()
         self._begin_request("正在确认房间…")
+        old_client = self._client
         def request():
+            if old_client and old_client.member_token:
+                try:
+                    old_client.leave()
+                except Exception:
+                    pass
             client = self._new_client()
             client.by_code(code)
             value = client.join(code, member, stream, device_id=self._device_id,
@@ -230,17 +389,37 @@ class RoomView(QWidget):
             return client, value
         self._start_request("join", request)
 
+    def refresh_default_room(self):
+        if not self._default_room:
+            self._notice("当前不是我的默认房间，不能刷新房间码")
+            return
+        member, stream = self._room_member_args()
+        self._begin_request("正在刷新房间码…")
+        old_client = self._client
+        def request():
+            if old_client and old_client.member_token:
+                try:
+                    old_client.leave()
+                except Exception:
+                    pass
+            client = self._new_client()
+            value = client.create("我的默认房间", member, stream, 4)
+            self._save_extra("room_default_token", client.member_token)
+            self._save_extra("room_default_code", str(value.get("room_code", "")))
+            return client, value
+        self._start_request("refresh", request)
+
     def _begin_request(self, text: str):
         self._generation += 1
-        self.btn_create.setEnabled(False)
         self.btn_join.setEnabled(False)
+        self.btn_refresh_code.setEnabled(False)
         self._notice(text)
 
     def _on_result(self, generation: int, action: str, value):
         if generation != self._generation:
             return
-        self.btn_create.setEnabled(True)
         self.btn_join.setEnabled(True)
+        self.btn_refresh_code.setEnabled(bool(self._client and self._default_room))
         if isinstance(value, Exception):
             self._notice(self._error_text(value))
             if action == "leave":
@@ -248,18 +427,27 @@ class RoomView(QWidget):
             if action in ("leave", "heartbeat") and getattr(value, "code", "") in ("invalid_token", "room_not_found"):
                 self._clear_room("房间已结束或身份失效，请重新加入")
             return
-        if action in ("create", "join"):
+        if action in ("create", "join", "default", "refresh"):
             self._client, value = value
+            self._default_room = action in ("default", "refresh")
             self._room_data = value
             self.lb_room.setText(f"房间：{value.get('room', {}).get('name', '')}")
-            self.lb_code.setText(value.get("room_code", "") or self.ed_code.text().upper())
+            self.lb_code.setText(value.get("room_code") or
+                                 value.get("room", {}).get("room_code", "") or
+                                 self.ed_code.text().upper())
             self.btn_leave.setEnabled(True)
+            self._self_member_id = value.get("self_member_id") or value.get("member_id", "")
             self._notice("已加入房间，正在加载成员")
             self._heartbeat_timer.start()
-            self._start_request("state", self._client.state)
+            if "members" in value:
+                self._apply_members(value.get("members", []))
+                self._notice(f"在线成员 {len(self._members)} 人")
+            else:
+                self._start_request("state", self._client.state)
         elif action in ("state", "heartbeat"):
             if action == "state":
                 self._room_data = value.get("room", self._room_data)
+                self._self_member_id = value.get("self_member_id", self._self_member_id)
             self._apply_members(value.get("members", []))
             self._notice(f"在线成员 {len(self._members)} 人")
         elif action == "leave":
@@ -318,6 +506,8 @@ class RoomView(QWidget):
             member_id = member.get("member_id", "")
             tile = RoomTile(member_id, member.get("name", "未命名"))
             tile.clicked.connect(self._select_tile)
+            tile.mute_toggled.connect(self._set_member_muted)
+            tile.set_muted(member_id in self._muted_members)
             self._tiles[member_id] = tile
             if count <= 1:
                 row, col = 0, 0
@@ -338,9 +528,20 @@ class RoomView(QWidget):
                 f"RoomTile {{ border: 2px solid {theme.color('accent.fg') if mid == self._selected else theme.color('border.default')}; border-radius: 6px; }}")
         self._sync_players()
 
+    def _set_member_muted(self, member_id: str, muted: bool):
+        if muted:
+            self._muted_members.add(member_id)
+        else:
+            self._muted_members.discard(member_id)
+        tile = self._tiles.get(member_id)
+        if tile:
+            tile.set_muted(muted)
+        self._sync_players()
+
     def _sync_players(self):
         streams = {m.get("member_id", ""): m for m in self._members
-                   if m.get("member_id") and m.get("read_url")}
+                   if m.get("member_id") and m.get("read_url")
+                   and m.get("member_id") != self._self_member_id}
         wanted = []
         if self._selected in streams:
             wanted.append(self._selected)
@@ -353,16 +554,23 @@ class RoomView(QWidget):
         for mid in wanted:
             width, height = (1280, 720) if mid == self._selected else (640, 360)
             specs[mid] = (streams[mid].get("read_url", ""), width, height)
+        replaced = {}
         for mid, player in list(self._players.items()):
             if mid not in specs or self._player_specs.get(mid) != specs[mid]:
                 self._players.pop(mid, None)
                 self._player_tokens.pop(mid, None)
                 self._player_specs.pop(mid, None)
-                threading.Thread(target=self._stop_player, args=(player,), daemon=True).start()
+                if mid in specs:
+                    replaced[mid] = player
+                else:
+                    threading.Thread(target=self._stop_player, args=(player,), daemon=True).start()
         for member in self._members:
             mid = member.get("member_id", "")
             tile = self._tiles.get(mid)
             if tile is None:
+                continue
+            if mid == self._self_member_id:
+                tile.clear("本机流不回放")
                 continue
             if mid not in streams:
                 tile.clear("未推流")
@@ -371,6 +579,8 @@ class RoomView(QWidget):
                 tile.clear("未订阅（最多 4 路）")
                 continue
             if mid in self._players:
+                self._players[mid].set_audio_enabled(
+                    not self.chk_mute.isChecked() and mid not in self._muted_members)
                 continue
             url, width, height = specs[mid]
             tile.set_status("连接中…")
@@ -381,12 +591,24 @@ class RoomView(QWidget):
                 on_frame=lambda arr, w, h, t=token, m=mid: self.frame.emit(t, m, arr, w, h),
                 on_state=lambda st, msg, t=token, m=mid: self.player_state.emit(t, m, st, msg),
                 on_log=lambda text, m=mid: self.player_log.emit(f"{m}: {text}"),
-                max_width=width, max_height=height, audio=False, jitter=True,
+                max_width=width, max_height=height, audio=True, jitter=True,
             )
+            player.set_audio_enabled(
+                not self.chk_mute.isChecked() and mid not in self._muted_members)
             self._players[mid] = player
             self._player_specs[mid] = (url, width, height)
-            threading.Thread(target=self._start_player, args=(mid, player, url),
+            threading.Thread(target=self._replace_player,
+                             args=(mid, replaced.get(mid), player, url, token),
                              daemon=True, name=f"RoomPlayer-{mid}").start()
+
+    def _replace_player(self, member_id: str, old_player: Player | None,
+                        player: Player, url: str, token: int):
+        if old_player:
+            self._stop_player(old_player)
+        if self._player_tokens.get(member_id) != token:
+            self._stop_player(player)
+            return
+        self._start_player(member_id, player, url)
 
     @staticmethod
     def _start_player(member_id: str, player: Player, url: str):
@@ -470,6 +692,7 @@ class RoomView(QWidget):
         self._members = []
         self._room_data = {}
         self._selected = ""
+        self._self_member_id = ""
         self._apply_members([])
         self.lb_room.setText("尚未加入房间")
         self.lb_code.clear()

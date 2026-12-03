@@ -258,8 +258,18 @@ class Player:
         self._t_last = time.time()
         self._frames_last = 0
         self._audio_stream = None
+        self._audio_enabled = threading.Event()
+        if audio:
+            self._audio_enabled.set()
         self._state = "idle"
         self._stderr_buf: list[str] = []
+
+    def set_audio_enabled(self, enabled: bool) -> None:
+        """Mute or resume audio without restarting the video pipeline."""
+        if enabled and self.audio:
+            self._audio_enabled.set()
+        else:
+            self._audio_enabled.clear()
 
     # ------------------------------------------------------------------ #
     def _set_state(self, st: str, msg: str = "") -> None:
@@ -574,7 +584,8 @@ class Player:
             if data is None:
                 break
             try:
-                stream.write(data)
+                stream.write(data if self._audio_enabled.is_set()
+                             else bytes(len(data)))
             except Exception:
                 break
         self._close_audio()
