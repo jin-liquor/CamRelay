@@ -1431,6 +1431,9 @@ class MainWindow(QMainWindow):
         self._clock.timeout.connect(self._tick)
         self._clock.start(1000)
 
+        # 把上次的配置回填到控件（UI 重写时漏掉过一次，别删）
+        self._apply_config_to_ui()
+
     # ------------------------------------------------------------------ #
     def _set_page(self, idx: int) -> None:
         idx = max(0, min(idx, self.stack.count() - 1))
