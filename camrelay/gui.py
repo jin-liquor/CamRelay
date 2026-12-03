@@ -35,6 +35,7 @@ from .widgets import Card, Console
 from .scheduler import Scheduler, load_schedule, save_schedule, ScheduleConfig
 from .schedule_ui import SchedulePage
 from .control import ControlClient, TriggerWatcher, ControlState
+from .room_view import RoomView
 
 
 # --------------------------------------------------------------------------- #
@@ -1795,7 +1796,7 @@ class MainWindow(QMainWindow):
         self.nav_group.setExclusive(True)
         self._navs: list[QPushButton] = []
         for idx, txt in enumerate(("录制 · 直播", "观看 · 回放",
-                                   "定时规则", "录像文件")):
+                                   "定时规则", "录像文件", "聊天室")):
             b = QPushButton(f"    {txt}")
             b.setObjectName("nav")
             b.setIcon(theme.nav_icon(idx))
@@ -1826,13 +1827,14 @@ class MainWindow(QMainWindow):
         self.view_page = ViewPage(self)
         self.schedule_page = SchedulePage(self)
         self.lib_page = LibraryPage(self)
+        self.room_page = RoomView(self)
         self.stack = QStackedWidget()
         self.stack.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         # 录制页和定时页内容多、行高固定，窗口矮的时候不能让它压缩，
         # 套一层滚动区：宁可出滚动条，也不要把卡片压成一条标题。
         # 观看页和录像页主体是视频，本身能伸缩，不加滚动区。
         for w in (self.send_page, self.view_page,
-                  self.schedule_page, self.lib_page):
+                  self.schedule_page, self.lib_page, self.room_page):
             self.stack.addWidget(self._scroll_host(w)
                                  if w in (self.send_page, self.schedule_page)
                                  else w)
@@ -1873,12 +1875,15 @@ class MainWindow(QMainWindow):
 
     def _set_page(self, idx: int) -> None:
         idx = max(0, min(idx, self.stack.count() - 1))
+        old_idx = self.stack.currentIndex()
+        if old_idx == 4 and idx != 4:
+            self.room_page.stop()
         self.stack.setCurrentIndex(idx)
         for i, b in enumerate(self._navs):
             b.setChecked(i == idx)
             b.setIcon(theme.nav_icon(
                 i, "fg.default" if i == idx else "fg.muted"))
-        names = ["录制 · 直播", "观看 · 回放", "定时规则", "录像文件"]
+        names = ["录制 · 直播", "观看 · 回放", "定时规则", "录像文件", "聊天室"]
         self.console.lb_title.setText(f"运行日志 · {names[idx]}")
         if idx == 3:
             self.lib_page.set_dir(self.send_page.ed_dir.text()
@@ -1985,6 +1990,7 @@ class MainWindow(QMainWindow):
         self.send_page.refresh_colors()
         self.view_page.refresh_colors()
         self.schedule_page.refresh_colors()
+        self.room_page.refresh_colors()
         theme.apply_titlebar(self)
 
     def _on_schedule_edited(self) -> None:
@@ -2133,7 +2139,7 @@ class MainWindow(QMainWindow):
             self.send_page.stop_remote_watch("")
         except Exception:
             pass
-        for page in (self.send_page, self.view_page, self.lib_page):
+        for page in (self.send_page, self.view_page, self.lib_page, self.room_page):
             try:
                 page.stop()
             except Exception:
