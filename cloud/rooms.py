@@ -211,6 +211,7 @@ class RoomStore:
 
     def _members_view(self, room: dict, now: int) -> list[dict]:
         members = []
+        # VISIBLE_TTL 只保留未主动离开的失联成员；leave() 会从 room['members'] 立即删除。
         for member in sorted(room["members"].values(), key=lambda item: item["joined_at"]):
             last_seen = int(member.get("last_seen", 0))
             if now - last_seen > self.VISIBLE_TTL:

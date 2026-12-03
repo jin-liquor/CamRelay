@@ -119,6 +119,24 @@ def test_missing_media_credentials_returns_configuration_error(monkeypatch, tmp_
     assert exc.value.code == "media_credentials_unavailable"
 
 
+def test_leave_api_removes_member_from_other_member_state(api):
+    base, _ = api
+    created = create_room(base, member_name="房主")
+    status, guest = call(base, "/api/rooms/join", method="POST", payload={
+        "room_code": created["room_code"], "member_name": "离开者", "device_id": "d_guest",
+    })
+    assert status == 200
+
+    status, result = call(base, "/api/rooms/leave", method="POST", token=guest["member_token"])
+    assert status == 200
+    assert result == {"ok": True}
+
+    status, state = call(base, "/api/rooms/state", token=created["member_token"])
+    assert status == 200
+    assert len(state["members"]) == 1
+    assert state["members"][0]["member_id"] == created["member_id"]
+
+
 def test_full_room_rejects_new_member(api):
     base, _ = api
     created = create_room(base, max_members=2)
@@ -158,6 +176,24 @@ def test_heartbeat_hides_member_after_five_minutes(tmp_path):
     assert heartbeat["members"][0]["online"] is True
 
 
+def test_heartbeat_timeout_keeps_zombie_offline_then_hides_after_visible_ttl(tmp_path):
+    clock = Clock()
+    store = RoomStore(tmp_path / "rooms.json", now=clock)
+    host = store.create({"name": "客厅", "member_name": "房主"})
+    zombie = store.join({"room_code": host["room_code"], "member_name": "掉线设备"})
+
+    clock.value += store.ONLINE_TTL + 1
+    heartbeat = store.heartbeat(host["member_token"])
+    zombie_view = next(item for item in heartbeat["members"]
+                       if item["member_id"] == zombie["member_id"])
+    assert zombie_view["online"] is False
+
+    clock.value += store.VISIBLE_TTL
+    hidden = store.heartbeat(host["member_token"])
+    assert zombie["member_id"] not in {item["member_id"] for item in hidden["members"]}
+    assert store.count(host["room_code"]) == 2
+
+
 def test_concurrent_join_never_exceeds_room_capacity(tmp_path):
     store = RoomStore(tmp_path / "rooms.json")
     host = store.create({"name": "并发房", "max_members": 4})
@@ -180,6 +216,23 @@ def test_concurrent_join_never_exceeds_room_capacity(tmp_path):
     assert store.count(host["room_code"]) == 4
 
 
+def test_leave_removes_member_from_other_member_views_and_decrements_count(tmp_path):
+    clock = Clock()
+    store = RoomStore(tmp_path / "rooms.json", now=clock)
+    host = store.create({"name": "客厅", "member_name": "房主"})
+    guest = store.join({"room_code": host["room_code"], "member_name": "离开者", "device_id": "d_guest"})
+
+    assert store.count(host["room_code"]) == 2
+    assert store.leave(guest["member_token"]) == {"ok": True}
+
+    state = store.state(host["member_token"])
+    heartbeat = store.heartbeat(host["member_token"])
+    assert [item["member_id"] for item in state["members"]] == [host["member_id"]]
+    assert [item["member_id"] for item in heartbeat["members"]] == [host["member_id"]]
+    assert len(state["members"]) == len(heartbeat["members"]) == 1
+    assert store.count(host["room_code"]) == 1
+
+
 def test_host_leave_transfers_to_oldest_online_member(tmp_path):
     store = RoomStore(tmp_path / "rooms.json")
     clock = Clock()
@@ -190,6 +243,9 @@ def test_host_leave_transfers_to_oldest_online_member(tmp_path):
     state = store.state(guest["member_token"])
     assert state["self_member_id"] == guest["member_id"]
     assert state["room"]["room_id"] == host["room_id"]
+    assert [member["member_id"] for member in state["members"]] == [guest["member_id"]]
+    assert store.count(host["room_code"]) == 1
+    assert store._rooms[host["room_id"]]["host_member_id"] == guest["member_id"]
 
 
 def test_expired_room_is_lazily_removed(tmp_path):
