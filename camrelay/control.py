@@ -21,7 +21,7 @@ import urllib.request
 from dataclasses import dataclass
 from typing import Callable, Optional
 
-from .credentials import ServerCred
+from .credentials import ServerCred, normalize_camcode
 
 
 @dataclass
@@ -64,6 +64,16 @@ class ControlClient:
         self.base = cred.control_base()      # http://host:8443
 
     # ------------------------------------------------------------------ #
+    @staticmethod
+    def _cam(camcode: str) -> str:
+        """CamCode 一律归一化后再上云。
+
+        观看端界面上显示的 CamCode 带横线（5VFY-4ZCR），发送端注册的是
+        归一化后的 5VFY42CR。若不统一，云端会当成两个摄像头，
+        命令投进一个没人监听的槽位，表现就是「远程唤醒没反应」。
+        """
+        return normalize_camcode(camcode or "")
+
     def _req(self, path: str, *, role: str, data: Optional[dict] = None,
              timeout: Optional[float] = None, retries: int = 3) -> Optional[dict]:
         url = self.base + path
@@ -99,30 +109,33 @@ class ControlClient:
     def trigger(self, camcode: str, duration_min: int = 30,
                 push: bool = True) -> Optional[dict]:
         return self._req("/api/v1/trigger", role="view",
-                         data={"camcode": camcode,
+                         data={"camcode": self._cam(camcode),
                                "duration_min": duration_min,
                                "push": push})
 
     def stop_remote(self, camcode: str) -> Optional[dict]:
-        return self._req("/api/v1/stop", role="view", data={"camcode": camcode})
+        return self._req("/api/v1/stop", role="view",
+                         data={"camcode": self._cam(camcode)})
 
     # --- 发送端 -------------------------------------------------------- #
     def poll(self, camcode: str, wait: float = 20.0) -> Optional[dict]:
         # 长轮询要留出比 wait 更长的超时，否则云端还没回就先断
-        return self._req(f"/api/v1/poll?camcode={camcode}&wait={wait:.0f}",
-                         role="pub", timeout=wait + 12.0, retries=0)
+        return self._req(
+            f"/api/v1/poll?camcode={self._cam(camcode)}&wait={wait:.0f}",
+            role="pub", timeout=wait + 12.0, retries=0)
 
     def ack(self, camcode: str, stage: str, detail: str = "",
             cmd_id: str = "") -> Optional[dict]:
         return self._req("/api/v1/ack", role="pub",
-                         data={"camcode": camcode, "stage": stage,
+                         data={"camcode": self._cam(camcode), "stage": stage,
                                "detail": detail, "cmd_id": cmd_id})
 
     # --- 双方 ---------------------------------------------------------- #
     def state(self, camcode: str) -> Optional[ControlState]:
-        r = self._req(f"/api/v1/state?camcode={camcode}", role="view")
+        cam = self._cam(camcode)
+        r = self._req(f"/api/v1/state?camcode={cam}", role="view")
         if r is None:
-            r = self._req(f"/api/v1/state?camcode={camcode}", role="pub")
+            r = self._req(f"/api/v1/state?camcode={cam}", role="pub")
         if not r:
             return None
         st = r.get("state") or {}

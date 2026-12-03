@@ -1265,9 +1265,11 @@ class LibraryPage(QWidget):
         for s in segs:
             mb = s.size / 1048576
             dur = s.duration or probe_duration(Path(s.path))
-            item = QListWidgetItem(
-                f"{s.name}   {mb:7.1f} MB   {dur:6.1f}s")
+            # 名字去掉 cam_ 前缀、字节数不补空格，否则 356px 列宽会把时长挤掉
+            short = s.name[4:] if s.name.startswith("cam_") else s.name
+            item = QListWidgetItem(f"{short}   {mb:.1f} MB · {dur:.1f}s")
             item.setData(Qt.UserRole, s.path)
+            item.setToolTip(s.path)
             self.list.addItem(item)
         self.lb_info.setText(f"{len(segs)} 个文件，共 {st.total_size_gb():.2f} GB")
 
