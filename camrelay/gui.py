@@ -1892,7 +1892,8 @@ class MainWindow(QMainWindow):
         idx = max(0, min(idx, self.stack.count() - 1))
         old_idx = self.stack.currentIndex()
         if old_idx == 4 and idx != 4:
-            self.room_page.stop()
+            # 切页不是退房：只暂停播放器，保留房间身份与心跳
+            self.room_page.suspend()
         self.stack.setCurrentIndex(idx)
         for i, b in enumerate(self._navs):
             b.setChecked(i == idx)

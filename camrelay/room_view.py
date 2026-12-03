@@ -348,6 +348,9 @@ class RoomView(QWidget):
         self._update_stream_from_camcode()
         if self._client is None:
             QTimer.singleShot(0, self.ensure_default_room)
+        else:
+            # 从别的页面切回来：房间没退，只需把播放器重新拉起来
+            QTimer.singleShot(0, self.resume)
 
     def _base_url(self) -> str:
         cred = self.app.cfg.cred()
@@ -843,8 +846,21 @@ class RoomView(QWidget):
         self.btn_leave.setEnabled(False)
         self._notice(notice)
 
+    def suspend(self):
+        """切到别的页面时调用：只停播放器，保留房间身份和心跳。
+
+        切页不是退房。这里停掉全部 ffmpeg 播放进程省资源，但
+        member_token、房间码、心跳都留着，切回来直接重新订阅，
+        不用重新 join 一次（那才是切页卡顿的原因）。
+        """
+        self._stop_players()
+
+    def resume(self):
+        """切回聊天室页时调用：把播放器重新拉起来。"""
+        self._sync_players()
+
     def stop(self):
-        """主窗口关闭或切页时调用；不等待网络和 ffmpeg 回收。"""
+        """主窗口关闭时调用；不等待网络和 ffmpeg 回收。"""
         self._generation += 1
         self._heartbeat_timer.stop()
         self._stop_room_recorders()
