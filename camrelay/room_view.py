@@ -133,11 +133,11 @@ class RoomTile(QWidget):
         self.status = QLabel("等待订阅")
         self.status.setObjectName("subtle")
         self.status.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
-        # 用文字而不是 emoji：🔊 在部分 Windows 字体下会渲染成空方块，
-        # 用户会以为按钮坏了、点不了。
+        # 用文字而不是 emoji：🔊 在部分 Windows 字体下会渲染成空方块。
+        # 宽度给够，否则"有声"两个字会挤在一起看不出是什么。
         self.btn_mute = QPushButton("有声")
         self.btn_mute.setCheckable(True)
-        self.btn_mute.setFixedSize(46, 26)
+        self.btn_mute.setFixedSize(52, 26)
         self.btn_mute.setCursor(Qt.PointingHandCursor)
         self.btn_mute.setToolTip("点一下静音这一路，再点恢复")
         self.btn_mute.setFocusPolicy(Qt.NoFocus)
@@ -380,14 +380,17 @@ class RoomView(QWidget):
         self._side_collapsed = not getattr(self, "_side_collapsed", False)
         collapsed = self._side_collapsed
         self.member_list.setVisible(not collapsed)
-        self.btn_side_toggle.setText("展开" if collapsed else "收起")
         if collapsed:
-            # 收起时只留一个窄竖条，别在画面右侧留一大块空白。
-            self.side_card.setMinimumWidth(96)
-            self.side_card.setMaximumWidth(96)
+            # 收起时只留一条窄竖条，文字竖排，别把"成员列表"截成半截。
+            self.side_card.setMinimumWidth(34)
+            self.side_card.setMaximumWidth(34)
+            self.btn_side_toggle.setText("成\n员\n▸")
+            self.btn_side_toggle.setToolTip("展开成员列表")
         else:
             self.side_card.setMinimumWidth(200)
             self.side_card.setMaximumWidth(260)
+            self.btn_side_toggle.setText("收起")
+            self.btn_side_toggle.setToolTip("收起成员列表，把空间让给画面")
 
     def showEvent(self, event):
         super().showEvent(event)
@@ -604,7 +607,7 @@ class RoomView(QWidget):
         self.member_list.clear()
         for member in self._members:
             status = "在线" if member.get("online", False) else "离线"
-            streaming = " · 推流中" if member.get("read_url") else " · 未推流"
+            streaming = " · 推流中" if member.get("streaming") else " · 未推流"
             item = QListWidgetItem(f"{member.get('name', '未命名')}  [{status}{streaming}]")
             item.setData(Qt.UserRole, member.get("member_id", ""))
             self.member_list.addItem(item)
@@ -663,8 +666,12 @@ class RoomView(QWidget):
         self._sync_players()
 
     def _sync_players(self):
+        # 只订阅「真的在推流」的成员。服务端已经用 MediaMTX 管理 API 判过
+        # 每路是否 online，没在推流的人 read_url 是空的 —— 以前拿到的地址
+        # 一样但没人推，Player 就会一直重连、把日志刷满。
         streams = {m.get("member_id", ""): m for m in self._members
-                   if m.get("member_id") and m.get("read_url")}
+                   if m.get("member_id") and m.get("read_url")
+                   and m.get("streaming", True)}
         wanted = []
         if self._selected in streams:
             wanted.append(self._selected)

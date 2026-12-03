@@ -1826,11 +1826,12 @@ class MainWindow(QMainWindow):
             lambda b: self._set_page(self.nav_group.id(b)))
         sl.addStretch(1)
         # 用词按用户约定：这个勾选框叫「最小化到系统栏」；
-        # 点右上角叉收进通知区域才是「最小化到托盘」，两者别混。
+        # 勾上后「点右上角叉」= 收进通知区域（最小化到托盘），
+        # 而「点最小化按钮」始终只是缩到任务栏，两者别混。
         self.chk_tray = QCheckBox("最小化到系统栏")
         self.chk_tray.setToolTip(
-            "勾选后点右上角关闭，窗口会收进任务栏通知区域，"
-            "录制与推流继续运行（即「最小化到托盘」）；"
+            "勾选后点右上角的 × 会把窗口收进任务栏通知区域（最小化到托盘），"
+            "录制与推流继续运行；点最小化按钮则始终只是缩到任务栏；"
             "要真正退出程序请用托盘图标的「退出」")
         sl.addWidget(self.chk_tray)
         sl.addSpacing(6)
@@ -1986,12 +1987,10 @@ class MainWindow(QMainWindow):
         QApplication.quit()
 
     def changeEvent(self, ev) -> None:
-        # 最小化（点任务栏的最小化按钮）也收进托盘，免得占着任务栏
-        if (ev.type() == QEvent.WindowStateChange
-                and self.isMinimized()
-                and self.cfg.tray_minimize
-                and self.tray is not None):
-            QTimer.singleShot(0, self._hide_to_tray)
+        # 注意：以前这里"一最小化就收进托盘"，导致点最小化按钮直接消失在任务栏，
+        # 跟用户预期不符。现在的分工是：
+        #   点最小化  -> 正常缩到任务栏（本方法不拦）
+        #   点关闭    -> 按设置收进通知区域（见 closeEvent）
         super().changeEvent(ev)
 
     def _refresh_theme_button(self) -> None:

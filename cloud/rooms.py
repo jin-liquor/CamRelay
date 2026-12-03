@@ -11,12 +11,15 @@ import secrets
 import string
 import threading
 import time
+import urllib.request
 from pathlib import Path
 from urllib.parse import quote
 
 
 MEDIA_PATH_PREFIX = "live/"
 DEFAULT_READ_LATENCY = 200
+# MediaMTX 管理 API（本机回环，用于判断某个 path 上是否真的有人在推流）。
+MTX_API = os.environ.get("CR_MTX_API", "http://127.0.0.1:9997").rstrip("/")
 
 
 class RoomError(Exception):
@@ -44,6 +47,7 @@ class RoomStore:
     ROOM_TTL = 24 * 60 * 60
     ONLINE_TTL = 30
     VISIBLE_TTL = 5 * 60
+    MTX_API = MTX_API
     CODE_ALPHABET = string.ascii_uppercase + string.digits
 
     def __init__(self, state_file: str | os.PathLike[str], *, now=None):
@@ -209,6 +213,34 @@ class RoomStore:
             "expires_at": room["expires_at"],
         }
 
+    def _path_online(self, stream_path: str) -> bool:
+        """问 MediaMTX 这个 path 上现在到底有没有人在推流。
+
+        客户端只看 read_url 是分不清"填了路径"和"真的在推"的 —— 于是
+        对方没推流时它会拿着一个必然失败的地址反复重连、把日志刷满。
+        这里直接查一次管理 API，拿不到（未配置/超时）就返回 False，
+        让客户端把这一路当作"未推流"而不是"连不上"。
+        """
+        if not stream_path:
+            return False
+        if not self.MTX_API:
+            # 没配置管理 API（例如单元测试或精简部署）时不阻塞请求。
+            return False
+        url = f"{self.MTX_API}/v3/paths/get/{quote('live/' + stream_path, safe='')}"
+        try:
+            req = urllib.request.Request(url)
+            api_user = os.environ.get("CR_MTX_API_USER", "")
+            if api_user:
+                import base64
+                token = base64.b64encode(api_user.encode()).decode()
+                req.add_header("Authorization", f"Basic {token}")
+            # 超时要短：这是每个请求都会走的路径，不能让它拖慢接口。
+            with urllib.request.urlopen(req, timeout=0.6) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+        except Exception:  # noqa: BLE001
+            return False
+        return bool(data.get("online")) and bool(data.get("available", True))
+
     def _members_view(self, room: dict, now: int) -> list[dict]:
         members = []
         # VISIBLE_TTL 只保留未主动离开的失联成员；leave() 会从 room['members'] 立即删除。
@@ -217,12 +249,16 @@ class RoomStore:
             if now - last_seen > self.VISIBLE_TTL:
                 continue
             stream_path = member.get("stream_path", "")
+            online = now - last_seen <= self.ONLINE_TTL
+            streaming = online and self._path_online(stream_path)
             members.append({
                 "member_id": member["member_id"],
                 "name": member["name"],
                 "stream_path": stream_path,
-                "read_url": self._read_url(stream_path),
-                "online": now - last_seen <= self.ONLINE_TTL,
+                # 没在推流就不给地址，客户端自然不会去连一个空的 path。
+                "read_url": self._read_url(stream_path) if streaming else "",
+                "online": online,
+                "streaming": streaming,
             })
         return members
 

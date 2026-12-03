@@ -36,6 +36,9 @@ def fake_media_credentials(monkeypatch, tmp_path):
 @pytest.fixture
 def api(monkeypatch, tmp_path):
     store = RoomStore(tmp_path / "rooms.json")
+    # 单元测试里不去真的问 MediaMTX；默认让所有 path 视为"在推流"，
+    # 这样 read_url 才会生成，和旧断言保持一致。
+    monkeypatch.setattr(type(store), "_path_online", lambda self, path: bool(path))
     monkeypatch.setattr(server, "_rooms", store)
     httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
     thread = threading.Thread(target=httpd.serve_forever, daemon=True)
