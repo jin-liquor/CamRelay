@@ -192,6 +192,10 @@ class SendPage(QWidget):
     state_signal = pyqtSignal(str, str)
     remote_status = pyqtSignal(str)
     remote_command = pyqtSignal(object)
+    scan_result = pyqtSignal(int, object, object)
+    scan_failed = pyqtSignal(int, str)
+    archive_result = pyqtSignal(object)
+    record_stop_done = pyqtSignal(object)
 
     def __init__(self, app: "MainWindow"):
         super().__init__()
@@ -199,6 +203,15 @@ class SendPage(QWidget):
         self.recorder: Recorder | None = None
         self.storage: Storage | None = None
         self._pending_segments: list[Path] = []
+        self._segment_lock = threading.Lock()
+        self._archive_lock = threading.Lock()
+        self._record_generation = 0
+        self._archive_processing: set[str] = set()
+        self._archive_completed: set[str] = set()
+        self._maintenance_inflight = False
+        self._scan_request_id = 0
+        self._scan_button: QPushButton | None = None
+        self._stopping_recorder: Recorder | None = None
         self._started_at: float = 0
         # 手动启动时置 True —— 定时器不会把它自动停掉，尊重用户意图
         self._manual: bool = False
@@ -214,6 +227,10 @@ class SendPage(QWidget):
         self.state_signal.connect(self._apply_state)
         self.remote_status.connect(self._apply_remote_status)
         self.remote_command.connect(self._apply_remote_command)
+        self.scan_result.connect(self._apply_device_scan)
+        self.scan_failed.connect(self._on_device_scan_failed)
+        self.archive_result.connect(self._on_archive_finished)
+        self.record_stop_done.connect(self._on_record_stop_done)
 
         self._reap = QTimer(self)
         self._reap.timeout.connect(self._reap_segments)
@@ -267,6 +284,7 @@ class SendPage(QWidget):
         # --- 左 1：视频源 ---
         g_cam = Card("视频源")
         btn_scan = QPushButton("刷新设备")
+        self._scan_button = btn_scan
         btn_scan.clicked.connect(self.scan_devices)
         g_cam.head_widget(btn_scan)
         btn_free = QPushButton("解除占用")
@@ -598,29 +616,36 @@ class SendPage(QWidget):
             self._append_log(f"[ui] 已复制 CamCode：{code}")
 
     def scan_devices(self) -> None:
-        """用 ffmpeg -list_devices 枚举 dshow 设备。"""
+        """在后台用 ffmpeg -list_devices 枚举 dshow 设备。"""
         from .ffmpeg_util import ffmpeg
-        import subprocess, re
-        self.cb_video.clear()
-        self.cb_audio.clear()
-        creation = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
-        try:
-            r = subprocess.run(
-                [ffmpeg(), "-hide_banner", "-list_devices", "true",
-                 "-f", "dshow", "-i", "dummy"],
-                capture_output=True, timeout=20, creationflags=creation)
-        except Exception as exc:
-            self._append_log(f"[scan] 失败：{exc}")
-            return
-        text = (r.stdout + r.stderr).decode("utf-8", "replace")
-        # 三种输出格式都要能吃，实测记录：
-        #   ffmpeg 8.x：「"名字" (video)」/「"名字" (audio)」，无分节标题
-        #   ffmpeg 9.x：视频设备被标成 (none)，只有音频还是 (audio)
-        #               例：[in#0 @ ...] "1080P USB Camera" (none)
-        #   老版本    ：「DirectShow video devices」分节 + 缩进的「名字」
-        # 所以判定顺序必须是：先认 (audio)，再认 (video)/(none)，
-        # 其余带引号名字的行按分节标题兜底。Alternative name 行必须跳过，
-        # 否则会把 @device_pnp_ 之类的别名当成设备名加进列表。
+        import subprocess
+
+        self._scan_request_id += 1
+        request_id = self._scan_request_id
+        ffmpeg_path = ffmpeg()
+        self._append_log("[scan] 正在扫描摄像头和麦克风…")
+
+        def work() -> None:
+            creation = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+            try:
+                r = subprocess.run(
+                    [ffmpeg_path, "-hide_banner", "-list_devices", "true",
+                     "-f", "dshow", "-i", "dummy"],
+                    capture_output=True, timeout=20, creationflags=creation)
+                text = (r.stdout + r.stderr).decode("utf-8", "replace")
+                videos, audios = self._parse_devices(text)
+                self.scan_result.emit(request_id, videos, audios)
+            except Exception as exc:  # noqa: BLE001
+                self.scan_failed.emit(request_id, f"{type(exc).__name__}: {exc}")
+
+        threading.Thread(target=work, daemon=True, name="DeviceScan").start()
+
+    @staticmethod
+    def _parse_devices(text: str) -> tuple[list[str], list[str]]:
+        """解析 ffmpeg dshow 输出，不触碰 Qt 控件。"""
+        import re
+        videos: list[str] = []
+        audios: list[str] = []
         section = None
         for line in text.splitlines():
             if "DirectShow video devices" in line:
@@ -636,15 +661,47 @@ class SendPage(QWidget):
                 continue
             name = m.group(1)
             if "(audio)" in line:
-                self.cb_audio.addItem(name)
+                audios.append(name)
             elif "(video)" in line or "(none)" in line:
-                self.cb_video.addItem(name)
+                videos.append(name)
             elif section == "v":
-                self.cb_video.addItem(name)
+                videos.append(name)
             elif section == "a":
-                self.cb_audio.addItem(name)
-        self._append_log(f"[scan] 摄像头 {self.cb_video.count()} 个，麦克风 {self.cb_audio.count()} 个")
-        self._pick_preferred_devices()
+                audios.append(name)
+        return videos, audios
+
+    @staticmethod
+    def _restore_combo(cb: QComboBox, values: list[str], current: str) -> None:
+        """刷新设备列表但保留用户当前输入，避免旧结果覆盖录制参数。"""
+        cb.blockSignals(True)
+        try:
+            cb.clear()
+            cb.addItems(values)
+            if current:
+                if cb.findText(current) < 0:
+                    cb.addItem(current)
+                cb.setCurrentText(current)
+        finally:
+            cb.blockSignals(False)
+        if current:
+            SendPage._set_combo_text(cb, current)
+
+    def _apply_device_scan(self, request_id: int,
+                           videos: list[str], audios: list[str]) -> None:
+        if request_id != self._scan_request_id:
+            return
+        current_video = self.cb_video.currentText().strip()
+        current_audio = self.cb_audio.currentText().strip()
+        self._restore_combo(self.cb_video, videos, current_video)
+        self._restore_combo(self.cb_audio, audios, current_audio)
+        if not current_video:
+            self._pick_preferred_devices()
+        self._append_log(f"[scan] 摄像头 {self.cb_video.count()} 个，麦克风 "
+                         f"{self.cb_audio.count()} 个")
+
+    def _on_device_scan_failed(self, request_id: int, message: str) -> None:
+        if request_id == self._scan_request_id:
+            self._append_log(f"[scan] 失败：{message}")
 
     @staticmethod
     def _set_combo_text(cb: QComboBox, text: str) -> None:
@@ -709,6 +766,9 @@ class SendPage(QWidget):
         self.btn_stop.setEnabled(busy)
 
     def start(self, auto: bool = False, force_push: bool | None = None) -> None:
+        if self._stopping_recorder is not None:
+            self._append_log("[ui] 正在释放摄像头，请稍后再开始")
+            return
         cfg = self.app.cfg
         cred = cfg.cred()
         camcode = normalize_camcode(self.ed_cam.text())
@@ -746,11 +806,14 @@ class SendPage(QWidget):
             push_bitrate_k=self._bitrate_kbps(),
         )
         self.storage = Storage(out_dir, cfg.disk_min_free_gb)
+        self._record_generation += 1
+        record_generation = self._record_generation
         self.recorder = Recorder(
             opts,
-            on_log=lambda s: self.log_signal.emit(s),
-            on_segment=lambda p: self._enqueue_segment(p),
-            on_state=self._on_state,
+            on_log=lambda s, gen=record_generation: self._record_log(gen, s),
+            on_segment=self._enqueue_segment,
+            on_state=lambda st, msg, gen=record_generation:
+                self._on_state(gen, st, msg),
         )
         self._started_at = time.time()
         self._manual = not auto
@@ -760,41 +823,121 @@ class SendPage(QWidget):
         push_desc = "＋推流" if push_wanted else "（不推流）"
         self._append_log(f"[ui] 开始录制{tag} {push_desc} → {out_dir}")
 
-    def _enqueue_segment(self, p: Path) -> None:
-        self._pending_segments.append(p)
+    def _record_log(self, generation: int, message: str) -> None:
+        if generation == self._record_generation:
+            self.log_signal.emit(message)
 
-    def _reap_segments(self) -> None:
-        """把已写完的 TS 分段归档成 MP4（只在文件大小稳定后才动它）。"""
-        if self.storage is not None:
+    def _enqueue_segment(self, p: Path) -> None:
+        p = Path(p)
+        key = str(p)
+        with self._segment_lock:
+            if key in self._archive_completed or key in self._archive_processing:
+                return
+            if p not in self._pending_segments:
+                self._pending_segments.append(p)
+
+    def _reap_segments(self, force: bool = False) -> None:
+        """异步归档 TS 并清理水位，停止/定时器/退出不会重复处理。"""
+        storage = self.storage
+        if storage is None:
+            return
+        with self._archive_lock:
+            if self._maintenance_inflight:
+                return
+            self._maintenance_inflight = True
+        candidates: list[Path] = []
+        now = time.time()
+        with self._segment_lock:
             for p in list(self._pending_segments):
+                key = str(p)
+                if key in self._archive_processing or key in self._archive_completed:
+                    continue
                 try:
-                    st = p.stat()
+                    age = now - p.stat().st_mtime
                 except OSError:
                     self._pending_segments.remove(p)
                     continue
-                # 只有比当前正在写的更早的分段才归档；正在写的那个会持续长大
-                age = time.time() - st.st_mtime
-                if age < 12:
+                if not force and age < 12:
                     continue
                 self._pending_segments.remove(p)
-                mp4 = self.storage.archive_segment(p, delete_source=True)
-                if mp4:
-                    self._append_log(f"[store] 归档 {mp4.name}  "
-                                     f"{mp4.stat().st_size/1048576:.1f} MB")
-                else:
-                    self._append_log(f"[store] 归档失败 {p.name}")
-        # 水位检查 + 保留期清理 —— 必须独立于“有没有待归档分段”执行，
-        # 否则空闲时永远不会清理旧录像（曾经就是这样漏掉的）。
-        if self.storage:
-            sched = self.app.schedule
-            self.storage.min_free_gb = sched.min_free_gb
-            deleted = self.storage.enforce_watermark(sched.keep_days)
-            for d in deleted:
-                self._append_log(f"[store] 删除旧录像 {d.name}（保留 {sched.keep_days:.0f} 天）")
+                self._archive_processing.add(key)
+                candidates.append(p)
+        sched = self.app.schedule
+        keep_days = sched.keep_days
+        min_free_gb = sched.min_free_gb
 
-    def _on_state(self, st: str, msg: str) -> None:
+        def work() -> None:
+            results: list[tuple[str, str, str]] = []
+            deleted: list[Path] = []
+            error = ""
+            try:
+                storage.min_free_gb = min_free_gb
+                for p in candidates:
+                    try:
+                        mp4 = storage.archive_segment(p, delete_source=True)
+                        if mp4:
+                            results.append((str(p), "ok", str(mp4)))
+                        else:
+                            results.append((str(p), "failed", ""))
+                    except Exception as exc:  # noqa: BLE001
+                        results.append((str(p), "failed", ""))
+                        error = f"{type(exc).__name__}: {exc}"
+                deleted = storage.enforce_watermark(keep_days)
+            except Exception as exc:  # noqa: BLE001
+                error = f"{type(exc).__name__}: {exc}"
+            self.archive_result.emit({
+                "results": results,
+                "deleted": [str(p) for p in deleted],
+                "error": error,
+            })
+
+        threading.Thread(target=work, daemon=True, name="StorageMaintenance").start()
+
+    def _on_archive_finished(self, payload: dict) -> None:
+        with self._segment_lock:
+            for path, status, mp4 in payload.get("results", []):
+                self._archive_processing.discard(path)
+                p = Path(path)
+                if status == "ok":
+                    self._archive_completed.add(path)
+                elif p.exists() and p not in self._pending_segments:
+                    self._pending_segments.append(p)
+        for path, status, mp4 in payload.get("results", []):
+            p = Path(path)
+            if status == "ok":
+                try:
+                    size = Path(mp4).stat().st_size / 1048576
+                    self._append_log(f"[store] 归档 {Path(mp4).name}  {size:.1f} MB")
+                except OSError:
+                    self._append_log(f"[store] 归档完成 {Path(mp4).name}")
+            else:
+                self._append_log(f"[store] 归档失败 {p.name}")
+        for path in payload.get("deleted", []):
+            self._append_log(f"[store] 删除旧录像 {Path(path).name}（后台清理）")
+        if payload.get("error"):
+            self._append_log(f"[store] 后台维护失败：{payload['error']}")
+        with self._archive_lock:
+            self._maintenance_inflight = False
+
+    def _stop_recorder_worker(self, recorder: Recorder) -> None:
+        error = ""
+        try:
+            recorder.stop()
+        except Exception as exc:  # noqa: BLE001
+            error = f"{type(exc).__name__}: {exc}"
+        self.record_stop_done.emit(error)
+
+    def _on_record_stop_done(self, error: str) -> None:
+        if self._stopping_recorder is not None:
+            self._stopping_recorder = None
+        if error:
+            self._append_log(f"[recorder] 停止后台回收失败：{error}")
+        self._reap_segments(force=True)
+
+    def _on_state(self, generation: int, st: str, msg: str) -> None:
         # 可能在 recorder 后台线程被调用 → 只发信号，不碰控件
-        self.state_signal.emit(st, msg)
+        if generation == self._record_generation:
+            self.state_signal.emit(st, msg)
 
     def _apply_state(self, st: str, msg: str) -> None:
         key = {"recording": "success.fg", "reconnecting": "attention.fg",
@@ -814,20 +957,28 @@ class SendPage(QWidget):
         self.app.console.append("send", s)
 
     def stop(self) -> None:
-        if self.recorder:
-            self.recorder.stop()
-            self.recorder = None
+        recorder = self.recorder
+        self.recorder = None
+        self._record_generation += 1
+        if recorder is not None:
+            if self._stopping_recorder is None:
+                self._stopping_recorder = recorder
+                threading.Thread(
+                    target=self._stop_recorder_worker,
+                    args=(recorder,), daemon=True,
+                    name="RecorderStop").start()
+        elif self._stopping_recorder is None:
+            self._reap_segments(force=True)
         self._manual = False
         self._remote_session = False
         self._stop_heartbeat()
         if self._remote_timer:
             self._remote_timer.stop()
             self._remote_timer = None
-        self._reap_segments()
         self.set_busy(False)
         self._apply_state("stopped", "已停止")
         self.lb_elapsed.setText("")
-        self._append_log("[ui] 已停止")
+        self._append_log("[ui] 已停止，后台释放摄像头并归档")
 
     # ------------------------------------------------------------------ #
     # 定时调度回调（由主窗口的 Scheduler 驱动）
@@ -998,9 +1149,10 @@ class SendPage(QWidget):
 class ViewPage(QWidget):
     log_signal = pyqtSignal(str)
     # Player 的回调都在后台线程里，Qt 控件必须在主线程碰 → 一律走信号。
-    frame_signal = pyqtSignal(object, int, int)
-    stats_signal = pyqtSignal(object)
-    state_signal = pyqtSignal(str, str)
+    frame_signal = pyqtSignal(int, object, int, int)
+    stats_signal = pyqtSignal(int, object)
+    state_signal = pyqtSignal(int, str, str)
+    player_start_done = pyqtSignal(int, str)
     remote_result = pyqtSignal(object, str, int)
     remote_state = pyqtSignal(object)
 
@@ -1008,12 +1160,15 @@ class ViewPage(QWidget):
         super().__init__()
         self.app = app
         self.player: Player | None = None
+        self._player_generation = 0
+        self._player_lock = threading.Lock()
         self._auto_played = False
         self._build()
         self.log_signal.connect(self._append_log)
         self.frame_signal.connect(self._on_frame)
         self.stats_signal.connect(self._on_stats)
-        self.state_signal.connect(self._apply_state)
+        self.state_signal.connect(self._apply_player_state)
+        self.player_start_done.connect(self._on_player_start_done)
         self.remote_result.connect(self._on_wake_result)
         self.remote_state.connect(self._apply_remote_state)
 
@@ -1145,54 +1300,84 @@ class ViewPage(QWidget):
             return
         proto = ["rtsp", "srt", "hls"][self.cb_proto.currentIndex()]
         url = build_stream_url(cred, code, proto)
-
-        # 关键：先停掉正在跑的播放器。否则连点两次「观看」会有两个 ffmpeg
-        # 同时拉同一路流、各解码一份，CPU 翻倍，帧率掉到个位数。
-        if self.player is not None:
-            self._append_log("[ui] 已在播放，先停掉旧连接")
-            try:
-                self.player.stop()
-            except Exception:
-                pass
-            self.player = None
+        old_player = self.player
+        self._player_generation += 1
+        generation = self._player_generation
+        self.player = None
+        if old_player is not None:
+            self._append_log("[ui] 已在播放，后台停止旧连接")
 
         self._append_log(f"[ui] 拉流 {proto.upper()} → {code}")
-
-        # 分辨率不写死：Player 内部用 ffprobe 探真实尺寸再等比缩到预览上限。
-        # 原来写死 1280x720，发送端一改分辨率就花屏。
         pw, ph = {
             0: (960, 540),
             1: (1280, 720),
             2: (640, 360),
         }.get(self.cb_preview.currentIndex(), (960, 540))
-        # 所有回调都必须经 pyqtSignal 中转！
-        # Player 的回调跑在它自己的后台线程里，直接调 _on_frame 会在非 GUI
-        # 线程里碰 QImage / QWidget::update()，Windows 上表现为 Qt5Core.dll
-        # 0xC0000005 访问违例 —— 整个进程无 traceback 瞬间消失。
-        self.player = Player(
-            on_frame=lambda a, w, h: self.frame_signal.emit(a, w, h),
-            on_state=lambda st, m: self.state_signal.emit(st, m),
-            on_log=lambda s: self.log_signal.emit(s),
-            on_stats=lambda st: self.stats_signal.emit(st),
+        player = Player(
+            on_frame=lambda a, w, h, gen=generation:
+                self.frame_signal.emit(gen, a, w, h),
+            on_state=lambda st, m, gen=generation:
+                self.state_signal.emit(gen, st, m),
+            on_log=lambda s, gen=generation:
+                self.log_signal.emit(s) if gen == self._player_generation else None,
+            on_stats=lambda st, gen=generation:
+                self.stats_signal.emit(gen, st),
             max_width=pw,
             max_height=ph,
             audio=self.chk_audio.isChecked(),
         )
+        self.player = player
         self.set_busy(True)
         self.video.clear("连接中…")
-        self.player.start(url)
+        threading.Thread(
+            target=self._start_player_worker,
+            args=(generation, old_player, player, url),
+            daemon=True, name="PlayerStart").start()
 
-    def _on_frame(self, arr: np.ndarray, w: int, h: int) -> None:
-        # 只允许经 frame_signal 进主线程后调到这里（见 start() 里的注释）。
+    def _start_player_worker(self, generation: int,
+                             old_player: Player | None,
+                             player: Player, url: str) -> None:
+        error = ""
+        with self._player_lock:
+            if old_player is not None:
+                try:
+                    old_player.stop()
+                except Exception as exc:  # noqa: BLE001
+                    self.log_signal.emit(f"[player] 旧连接停止失败：{exc}")
+            if generation != self._player_generation:
+                return
+            try:
+                player.start(url)
+            except Exception as exc:  # noqa: BLE001
+                error = f"{type(exc).__name__}: {exc}"
+        self.player_start_done.emit(generation, error)
+
+    def _on_player_start_done(self, generation: int, error: str) -> None:
+        if generation != self._player_generation:
+            return
+        if error:
+            self.player = None
+            self.set_busy(False)
+            self._apply_player_state(generation, "error", f"播放启动失败：{error}")
+            self.video.clear("连接失败")
+
+    def _on_frame(self, generation: int, arr: np.ndarray,
+                  w: int, h: int) -> None:
+        if generation != self._player_generation:
+            return
         self.video.set_frame(arr, w, h)
 
-    def _on_stats(self, s: PlayerStats) -> None:
-        self.lb_stats.setText(f"{s.fps:5.1f} fps　{s.frames} 帧")
+    def _on_stats(self, generation: int, s: PlayerStats) -> None:
+        if generation == self._player_generation:
+            self.lb_stats.setText(f"{s.fps:5.1f} fps　{s.frames} 帧")
 
-    def _on_state(self, st: str, msg: str) -> None:
-        self.state_signal.emit(st, msg)
+    def _on_state(self, generation: int, st: str, msg: str) -> None:
+        if generation == self._player_generation:
+            self.state_signal.emit(generation, st, msg)
 
-    def _apply_state(self, st: str, msg: str) -> None:
+    def _apply_player_state(self, generation: int, st: str, msg: str) -> None:
+        if generation != self._player_generation:
+            return
         key = {"playing": "success.fg", "connecting": "attention.fg",
                "reconnecting": "attention.fg",
                "error": "danger.fg"}.get(st, "fg.muted")
@@ -1301,7 +1486,8 @@ class ViewPage(QWidget):
         self.lb_stats.setStyleSheet(
             f"color:{theme.color('fg.muted')};font-family:Consolas,monospace")
         if self.player is None:
-            self._apply_state("idle", self.lb_state.text() or "未连接")
+            self._apply_player_state(self._player_generation,
+                                     "idle", self.lb_state.text() or "未连接")
         col = theme.color("fg.subtle")
         self.lb_remote.setStyleSheet(f"color:{col}")
         self.dot_remote.setStyleSheet(f"font-size:12px;color:{col}")
@@ -1314,12 +1500,25 @@ class ViewPage(QWidget):
     def stop(self) -> None:
         if self._remote_poll.isActive():
             self._remote_poll.stop()
-        if self.player:
-            self.player.stop()
-            self.player = None
+        old_player = self.player
+        self._player_generation += 1
+        self.player = None
+        if old_player is not None:
+            threading.Thread(
+                target=self._stop_player_worker,
+                args=(old_player,), daemon=True,
+                name="PlayerStop").start()
         self.video.clear("未连接")
+        self._apply_player_state(self._player_generation, "idle", "未连接")
         self.set_busy(False)
-        self._append_log("[ui] 已停止")
+        self._append_log("[ui] 已停止，后台回收播放器")
+
+    def _stop_player_worker(self, player: Player) -> None:
+        with self._player_lock:
+            try:
+                player.stop()
+            except Exception as exc:  # noqa: BLE001
+                self.log_signal.emit(f"[player] 停止失败：{exc}")
 
 
 # --------------------------------------------------------------------------- #
@@ -1327,16 +1526,20 @@ class ViewPage(QWidget):
 # --------------------------------------------------------------------------- #
 class LibraryPage(QWidget):
     # Player 回调在后台线程，同样只能用信号回主线程。
-    frame_signal = pyqtSignal(object, int, int)
-    info_signal = pyqtSignal(str)
+    frame_signal = pyqtSignal(int, object, int, int)
+    info_signal = pyqtSignal(int, str)
+    playback_started = pyqtSignal(int, str)
 
     def __init__(self, app: "MainWindow"):
         super().__init__()
         self.app = app
         self.player: Player | None = None
+        self._player_generation = 0
+        self._player_lock = threading.Lock()
         self._build()
-        self.frame_signal.connect(lambda a, w, h: self.video.set_frame(a, w, h))
-        self.info_signal.connect(self.lb_info.setText)
+        self.frame_signal.connect(self._on_frame)
+        self.info_signal.connect(self._on_info)
+        self.playback_started.connect(self._on_playback_started)
 
     def _build(self) -> None:
         outer = QVBoxLayout(self)
@@ -1430,22 +1633,76 @@ class LibraryPage(QWidget):
         if not item:
             return
         path = item.data(Qt.UserRole)
-        self.stop()
+        old_player = self.player
+        self._player_generation += 1
+        generation = self._player_generation
+        self.player = None
         self.lb_info.setText(f"播放 {Path(path).name}")
-        # 本地文件回放必须关掉抖动缓冲：ffmpeg 解文件不受实时限速，帧会以
-        # 几百 fps 涌进来，PacedBuffer 只会不停丢帧，画面反而变成跳跃的。
-        # 抖动缓冲是为「网络流到达不均匀」设计的，回放不需要。
-        self.player = Player(
-            on_frame=lambda a, w, h: self.frame_signal.emit(a, w, h),
-            on_state=lambda st, m: self.info_signal.emit(m),
+        player = Player(
+            on_frame=lambda a, w, h, gen=generation:
+                self.frame_signal.emit(gen, a, w, h),
+            on_state=lambda st, m, gen=generation:
+                self.info_signal.emit(gen, m),
             max_width=1280, max_height=720, audio=True, jitter=False)
-        self.player.start(path)
+        self.player = player
+        threading.Thread(
+            target=self._start_playback_worker,
+            args=(generation, old_player, player, path),
+            daemon=True, name="PlaybackStart").start()
+
+    def _start_playback_worker(self, generation: int,
+                               old_player: Player | None,
+                               player: Player, path: str) -> None:
+        error = ""
+        with self._player_lock:
+            if old_player is not None:
+                try:
+                    old_player.stop()
+                except Exception as exc:  # noqa: BLE001
+                    error = f"停止旧回放失败：{exc}"
+            if generation == self._player_generation and not error:
+                try:
+                    player.start(path)
+                except Exception as exc:  # noqa: BLE001
+                    error = f"{type(exc).__name__}: {exc}"
+        if error:
+            self.playback_started.emit(generation, error)
+
+    def _on_frame(self, generation: int, arr: np.ndarray,
+                  w: int, h: int) -> None:
+        if generation == self._player_generation:
+            self.video.set_frame(arr, w, h)
+
+    def _on_info(self, generation: int, text: str) -> None:
+        if generation == self._player_generation:
+            self.lb_info.setText(text)
+
+    def _on_playback_started(self, generation: int, error: str) -> None:
+        if generation != self._player_generation or not error:
+            return
+        self.player = None
+        self.lb_info.setText(error)
+        self.video.clear("播放失败")
 
     def stop(self) -> None:
-        if self.player:
-            self.player.stop()
-            self.player = None
+        old_player = self.player
+        self._player_generation += 1
+        self.player = None
+        if old_player is not None:
+            threading.Thread(
+                target=self._stop_playback_worker,
+                args=(old_player,), daemon=True,
+                name="PlaybackStop").start()
         self.video.clear("未播放")
+
+    def _stop_playback_worker(self, player: Player) -> None:
+        with self._player_lock:
+            try:
+                player.stop()
+            except Exception as exc:  # noqa: BLE001
+                self.info_signal.emit(self._player_generation,
+                                      f"停止回放失败：{exc}")
+
 
 
 # --------------------------------------------------------------------------- #
