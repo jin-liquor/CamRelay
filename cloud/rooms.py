@@ -15,6 +15,10 @@ from pathlib import Path
 from urllib.parse import quote
 
 
+MEDIA_PATH_PREFIX = "live/"
+DEFAULT_READ_LATENCY = 200
+
+
 class RoomError(Exception):
     """可直接映射到聊天室 API 响应的业务错误。"""
 
@@ -142,16 +146,55 @@ class RoomStore:
     def _new_id(prefix: str) -> str:
         return prefix + secrets.token_hex(8)
 
+    def _read_credentials(self, protocol: str) -> tuple[str, str, str]:
+        credentials_path = Path(os.environ.get("CR_CREDENTIALS", "/opt/camrelay-control/credentials.json"))
+        credentials = None
+        try:
+            data = json.loads(credentials_path.read_text("utf-8"))
+            if isinstance(data, dict):
+                credentials = data
+        except (OSError, ValueError, TypeError):
+            pass
+
+        if credentials is None:
+            raw_auth = os.environ.get("CR_VIEW_AUTH", "")
+            view_user, separator, view_pw = raw_auth.partition(":")
+            credentials = {
+                "view_user": view_user if separator else "",
+                "view_pw": view_pw if separator else "",
+                "srt_read_pass": os.environ.get("CR_SRT_READ_PASS", ""),
+            }
+
+        view_user = str(credentials.get("view_user") or "")
+        view_pw = str(credentials.get("view_pw") or "")
+        srt_read_pass = str(credentials.get("srt_read_pass") or "")
+        if not view_user or not view_pw or (protocol == "srt" and not srt_read_pass):
+            raise RoomError(
+                500, "media_credentials_unavailable",
+                "服务端缺少有效的 MediaMTX 观看凭据配置",
+            )
+        return view_user, view_pw, srt_read_pass
+
     def _read_url(self, stream_path: str) -> str:
         if not stream_path:
             return ""
         host = os.environ.get("CR_PUBLIC_HOST", "82.156.138.27").strip()
         protocol = os.environ.get("CR_READ_PROTOCOL", "srt").strip().lower()
+        view_user, view_pw, srt_read_pass = self._read_credentials(protocol)
+        media_path = f"{MEDIA_PATH_PREFIX}{stream_path}"
         if protocol == "srt":
-            return f"srt://{host}:8890?mode=caller&streamid=read:{quote(stream_path, safe='') }"
+            latency = os.environ.get("CR_SRT_READ_LATENCY", str(DEFAULT_READ_LATENCY))
+            stream_id = f"read:{media_path}:{view_user}:{view_pw}"
+            query = (
+                f"mode=caller&streamid={quote(stream_id, safe=':/')}"
+                f"&pkt_size=1316&latency={latency}&timeout=8000000"
+                f"&passphrase={quote(srt_read_pass, safe='')}&pbkeylen=32"
+            )
+            return f"srt://{host}:8890?{query}"
         if protocol in ("rtsp", "rtsp+tcp"):
-            return f"rtsp://{host}:8554/{quote(stream_path, safe='') }"
-        raise RoomError(500, "persist_failed", "服务端读取协议配置无效")
+            auth = f"{quote(view_user, safe='')}:{quote(view_pw, safe='')}@"
+            return f"rtsp://{auth}{host}:8554/{quote(media_path, safe='/')}"
+        raise RoomError(500, "invalid_read_protocol", "服务端读取协议配置无效")
 
     def _refresh_expiry_locked(self, room: dict, now: int) -> None:
         room["last_activity"] = now

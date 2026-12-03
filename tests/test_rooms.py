@@ -3,6 +3,7 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 from http.server import ThreadingHTTPServer
 from urllib.error import HTTPError
+from urllib.parse import parse_qs, urlparse
 from urllib.request import Request, urlopen
 
 import pytest
@@ -17,6 +18,19 @@ class Clock:
 
     def __call__(self):
         return self.value
+
+
+@pytest.fixture(autouse=True)
+def fake_media_credentials(monkeypatch, tmp_path):
+    credentials = tmp_path / "credentials.json"
+    credentials.write_text(json.dumps({
+        "view_user": "fake-view",
+        "view_pw": "fake-view-password",
+        "srt_read_pass": "fake-srt-read-passphrase",
+    }), "utf-8")
+    monkeypatch.setenv("CR_CREDENTIALS", str(credentials))
+    monkeypatch.setenv("CR_PUBLIC_HOST", "media.example.test")
+    monkeypatch.setenv("CR_READ_PROTOCOL", "srt")
 
 
 @pytest.fixture
@@ -71,8 +85,38 @@ def test_create_join_and_state_api(api):
     status, state = call(base, "/api/rooms/state", token=joined["member_token"])
     assert status == 200
     assert [member["name"] for member in state["members"]] == ["房主", "手机"]
-    assert state["members"][1]["read_url"].startswith("srt://82.156.138.27:8890?")
+    read_url = state["members"][1]["read_url"]
+    assert read_url.startswith("srt://media.example.test:8890?")
+    query = parse_qs(urlparse(read_url).query)
+    assert query["streamid"] == ["read:live/cam-phone:fake-view:fake-view-password"]
+    assert query["pkt_size"] == ["1316"]
+    assert query["latency"] == ["200"]
+    assert query["timeout"] == ["8000000"]
+    assert query["passphrase"] == ["fake-srt-read-passphrase"]
+    assert query["pbkeylen"] == ["32"]
     assert "member_token" not in state["members"][1]
+
+
+def test_read_url_uses_rtsp_credentials_and_live_prefix(monkeypatch, tmp_path):
+    monkeypatch.setenv("CR_READ_PROTOCOL", "rtsp")
+    store = RoomStore(tmp_path / "rooms.json")
+    url = store._read_url("cam-one")
+    assert url == "rtsp://fake-view:fake-view-password@media.example.test:8554/live/cam-one"
+
+    monkeypatch.setenv("CR_READ_PROTOCOL", "rtsp+tcp")
+    assert store._read_url("cam-one") == url
+
+
+def test_missing_media_credentials_returns_configuration_error(monkeypatch, tmp_path):
+    monkeypatch.setenv("CR_CREDENTIALS", str(tmp_path / "missing.json"))
+    monkeypatch.delenv("CR_VIEW_AUTH", raising=False)
+    monkeypatch.delenv("CR_SRT_READ_PASS", raising=False)
+    store = RoomStore(tmp_path / "rooms.json")
+
+    with pytest.raises(RoomError) as exc:
+        store._read_url("cam-one")
+    assert exc.value.status == 500
+    assert exc.value.code == "media_credentials_unavailable"
 
 
 def test_full_room_rejects_new_member(api):
