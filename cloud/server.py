@@ -33,7 +33,12 @@ import time
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlparse, parse_qs
+from urllib.parse import urlparse, parse_qs, unquote
+
+try:
+    from cloud.rooms import RoomError, RoomStore
+except ImportError:  # 允许 systemd 直接执行 /opt/camrelay-control/server.py
+    from rooms import RoomError, RoomStore
 
 # --------------------------------------------------------------------------- #
 CONFIG = {
@@ -41,6 +46,7 @@ CONFIG = {
     "tls_cert": os.environ.get("CR_TLS_CERT", ""),
     "tls_key": os.environ.get("CR_TLS_KEY", ""),
     "state_file": os.environ.get("CR_STATE", "/opt/camrelay-control/state.json"),
+    "rooms_state_file": os.environ.get("CR_ROOM_STATE", "/opt/camrelay-control/rooms.json"),
     # 观看端账号 —— 允许触发/停止
     "view_auth": os.environ.get("CR_VIEW_AUTH", "view:CHANGE_ME"),
     # 发送端账号 —— 允许轮询/回报
@@ -57,6 +63,7 @@ CONFIG = {
 _lock = threading.Lock()
 # camcode -> {"cmd": {...}|None, "state": {...}}
 _cam: dict[str, dict] = {}
+_rooms = RoomStore(CONFIG["rooms_state_file"])
 
 
 def _now() -> float:
@@ -152,6 +159,14 @@ class Handler(BaseHTTPRequestHandler):
             return False
         return True
 
+    def _room_error(self, exc: RoomError) -> None:
+        self._reply(exc.status, {
+            "ok": False, "error": exc.code, "message": exc.message,
+        })
+
+    def _room_token(self) -> str:
+        return self.headers.get("X-Member-Token", "")
+
     def log_message(self, fmt, *args):    # 别把每个请求都刷进 journal
         return
 
@@ -160,6 +175,21 @@ class Handler(BaseHTTPRequestHandler):
         u = urlparse(self.path)
         q = parse_qs(u.query)
         path = u.path.rstrip("/") or "/"
+
+        if path.startswith("/api/rooms/by-code/"):
+            code = unquote(path.rsplit("/", 1)[-1])
+            try:
+                self._reply(200, _rooms.by_code(code))
+            except RoomError as exc:
+                self._room_error(exc)
+            return
+
+        if path == "/api/rooms/state":
+            try:
+                self._reply(200, _rooms.state(self._room_token()))
+            except RoomError as exc:
+                self._room_error(exc)
+            return
 
         if path == "/healthz":
             self._reply(200, {"ok": True, "ts": _now()})
@@ -214,6 +244,34 @@ class Handler(BaseHTTPRequestHandler):
         u = urlparse(self.path)
         path = u.path.rstrip("/") or "/"
         body = self._body()
+
+        if path == "/api/rooms/create":
+            try:
+                self._reply(200, _rooms.create(body))
+            except RoomError as exc:
+                self._room_error(exc)
+            return
+
+        if path == "/api/rooms/join":
+            try:
+                self._reply(200, _rooms.join(body))
+            except RoomError as exc:
+                self._room_error(exc)
+            return
+
+        if path == "/api/rooms/leave":
+            try:
+                self._reply(200, _rooms.leave(self._room_token()))
+            except RoomError as exc:
+                self._room_error(exc)
+            return
+
+        if path == "/api/rooms/heartbeat":
+            try:
+                self._reply(200, _rooms.heartbeat(self._room_token()))
+            except RoomError as exc:
+                self._room_error(exc)
+            return
 
         if path == "/api/v1/trigger":
             if not self._need("view"):

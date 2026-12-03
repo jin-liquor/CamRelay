@@ -62,9 +62,11 @@
 | `/opt/mediamtx/mediamtx.yml` | 主配置（**鉴权哈希与 SRT 口令在这里**） |
 | `/opt/mediamtx/mediamtx.yml.bak.<时间戳>` | 每次轮换密钥自动备份 |
 | `/opt/camrelay-control/server.py` | 控制服务（纯标准库，无第三方依赖） |
+| `/opt/camrelay-control/rooms.py` | 房间管理模块（必须与 server.py 同目录） |
 | `/opt/camrelay-control/rotate-keys.py` | **密钥轮换 / ServerKey 生成脚本** |
 | `/opt/camrelay-control/credentials.json` | **当前明文凭证**（权限 600，唯一能反查明文的地方） |
-| `/opt/camrelay-control/state.json` | 运行时状态（哪个 CamCode 在直播），可安全删除 |
+| `/opt/camrelay-control/state.json` | 运行时控制状态（哪个 CamCode 在直播），可安全删除 |
+| `/opt/camrelay-control/rooms.json` | 聊天室运行状态；删除会清空房间和成员 |
 | `/etc/systemd/system/mediamtx.service` | 流媒体服务单元 |
 | `/etc/systemd/system/camrelay-control.service` | 控制服务单元（**明文账号密码在这里的 Environment=**） |
 | `journalctl -u mediamtx` / `-u camrelay-control` | 日志（都走 journald，不落文件） |
@@ -302,7 +304,7 @@ sudo systemctl start mediamtx && journalctl -u mediamtx -n 30 --no-pager
 # 1. 二进制
 sudo mkdir -p /opt/mediamtx /opt/camrelay-control
 #   mediamtx → /opt/mediamtx/mediamtx (chmod +x)
-#   mediamtx.yml / server.py / rotate-keys.py → 对应目录
+#   mediamtx.yml / server.py / rooms.py / rotate-keys.py → 对应目录
 
 # 2. 服务
 sudo tee /etc/systemd/system/mediamtx.service >/dev/null <<'EOF'
@@ -337,6 +339,7 @@ Group=ubuntu
 WorkingDirectory=/opt/camrelay-control
 Environment=CR_LISTEN=0.0.0.0:8443
 Environment=CR_STATE=/opt/camrelay-control/state.json
+Environment=CR_ROOM_STATE=/opt/camrelay-control/rooms.json
 Environment=CR_VIEW_AUTH=view:<观看密码>
 Environment=CR_PUB_AUTH=pub:<推流密码>
 Environment=CR_DEFAULT_MIN=30
