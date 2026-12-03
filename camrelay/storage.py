@@ -12,6 +12,9 @@ from typing import Optional
 
 from .recorder import remux_to_mp4, probe_duration
 
+# 同一片段归档失败这么多次就放弃，避免未知原因导致长时间刷日志
+MAX_ARCHIVE_ATTEMPTS = 3
+
 
 @dataclass
 class SegmentInfo:
@@ -21,6 +24,27 @@ class SegmentInfo:
     mtime: float
     duration: float = 0.0
     archived: bool = False
+    # 归档失败次数（持久化在索引里）：>= MAX_ARCHIVE_ATTEMPTS 时不再重试
+    attempts: int = 0
+
+
+@dataclass
+class ArchiveResult:
+    """一次归档的结果，三态与 recorder.RemuxResult 对齐。
+
+    * ``ok``      —— 已生成 MP4
+    * ``skipped`` —— 无需归档（空片段已清理 / 源文件不在 / 已放弃）
+    * ``failed``  —— 真失败；``final`` 为 True 表示已达重试上限，不要再排队
+    """
+
+    status: str
+    mp4: Optional[Path] = None
+    reason: str = ""
+    attempts: int = 0
+
+    @property
+    def final(self) -> bool:
+        return self.status == "failed" and self.attempts >= MAX_ARCHIVE_ATTEMPTS
 
 
 class Storage:
@@ -83,12 +107,19 @@ class Storage:
         return out
 
     # ------------------------------------------------------------------ #
-    def archive_segment(self, ts_path: Path, delete_source: bool = True) -> Optional[Path]:
-        """把一个已关闭的 TS 分段归档成 MP4，更新索引。"""
+    def archive_segment(self, ts_path: Path) -> ArchiveResult:
+        """把一个已关闭的 TS 分段归档成 MP4，返回三态结果。
+
+        空片段由 ``remux_to_mp4`` 清理并记为 skipped，不算失败；
+        真失败会累计次数，达到 ``MAX_ARCHIVE_ATTEMPTS`` 后标记为最终失败，
+        调用方据此停止重试（否则任何未知原因都会无限刷日志）。
+        """
         ts_path = Path(ts_path)
-        mp4 = remux_to_mp4(ts_path, delete_source=delete_source)
+        result = remux_to_mp4(ts_path, delete_source=True)
         with self._lock:
-            if mp4 is not None:
+            info = self._index.get(ts_path.name)
+            if result.status == "ok" and result.mp4 is not None:
+                mp4 = result.mp4
                 dur = probe_duration(mp4)
                 try:
                     st = mp4.stat()
@@ -98,8 +129,24 @@ class Storage:
                 except OSError:
                     pass
                 self._index.pop(ts_path.name, None)
+                self._save_index()
+                return ArchiveResult("ok", mp4, result.reason, 0)
+
+            if result.status == "skipped":
+                # 空片段/源文件已不在 —— 索引里没有它的残留就无需落盘
+                if info is not None:
+                    self._index.pop(ts_path.name, None)
+                    self._save_index()
+                return ArchiveResult("skipped", None, result.reason, 0)
+
+            attempts = (info.attempts if info is not None else 0) + 1
+            if info is None:
+                info = SegmentInfo(name=ts_path.name, path=str(ts_path), size=0,
+                                   mtime=time.time(), archived=False)
+                self._index[ts_path.name] = info
+            info.attempts = attempts
             self._save_index()
-        return mp4
+            return ArchiveResult("failed", None, result.reason, attempts)
 
     # ------------------------------------------------------------------ #
     def disk_free_gb(self, path: Optional[str] = None) -> float:

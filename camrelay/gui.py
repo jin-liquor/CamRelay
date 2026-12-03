@@ -868,20 +868,23 @@ class SendPage(QWidget):
         min_free_gb = sched.min_free_gb
 
         def work() -> None:
-            results: list[tuple[str, str, str]] = []
+            # 每条结果：(源文件, 三态, MP4 或空, 原因)。三态必须区分，
+            # 否则空片段会被当成失败反复排队，形成无限重试。
+            results: list[tuple[str, str, str, str, bool]] = []
             deleted: list[Path] = []
             error = ""
             try:
                 storage.min_free_gb = min_free_gb
                 for p in candidates:
                     try:
-                        mp4 = storage.archive_segment(p, delete_source=True)
-                        if mp4:
-                            results.append((str(p), "ok", str(mp4)))
-                        else:
-                            results.append((str(p), "failed", ""))
+                        r = storage.archive_segment(p)
+                        results.append((str(p), r.status,
+                                        str(r.mp4) if r.mp4 else "",
+                                        r.reason, r.final))
                     except Exception as exc:  # noqa: BLE001
-                        results.append((str(p), "failed", ""))
+                        # 异常本身也可能是偶发 IO，按失败计一次，不立刻放弃
+                        results.append((str(p), "failed", "",
+                                        f"{type(exc).__name__}: {exc}", False))
                         error = f"{type(exc).__name__}: {exc}"
                 deleted = storage.enforce_watermark(keep_days)
             except Exception as exc:  # noqa: BLE001
@@ -896,14 +899,20 @@ class SendPage(QWidget):
 
     def _on_archive_finished(self, payload: dict) -> None:
         with self._segment_lock:
-            for path, status, mp4 in payload.get("results", []):
+            for item in payload.get("results", []):
+                path, status = item[0], item[1]
+                final = item[4] if len(item) > 4 else False
                 self._archive_processing.discard(path)
                 p = Path(path)
-                if status == "ok":
+                if status == "ok" or status == "skipped" or final:
+                    # 成功、无需归档、以及已达重试上限的坏片段都不再排队
                     self._archive_completed.add(path)
                 elif p.exists() and p not in self._pending_segments:
                     self._pending_segments.append(p)
-        for path, status, mp4 in payload.get("results", []):
+        for item in payload.get("results", []):
+            path, status, mp4 = item[0], item[1], item[2]
+            reason = item[3] if len(item) > 3 else ""
+            final = item[4] if len(item) > 4 else False
             p = Path(path)
             if status == "ok":
                 try:
@@ -911,8 +920,14 @@ class SendPage(QWidget):
                     self._append_log(f"[store] 归档 {Path(mp4).name}  {size:.1f} MB")
                 except OSError:
                     self._append_log(f"[store] 归档完成 {Path(mp4).name}")
+            elif status == "skipped":
+                self._append_log(f"[store] 跳过 {p.name}：{reason or '无需归档'}")
+            elif final:
+                self._append_log(
+                    f"[store] 放弃归档 {p.name}：{reason or '原因未知'}"
+                    f"（已连续失败，不再重试）")
             else:
-                self._append_log(f"[store] 归档失败 {p.name}")
+                self._append_log(f"[store] 归档失败 {p.name}：{reason or '原因未知'}")
         for path in payload.get("deleted", []):
             self._append_log(f"[store] 删除旧录像 {Path(path).name}（后台清理）")
         if payload.get("error"):

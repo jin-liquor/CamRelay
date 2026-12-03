@@ -261,7 +261,7 @@ class Recorder:
             # 都要 flush），给 4s：让它自己走完，设备才会被正常释放；
             # 提前 kill 会在注册表里留下「还在用相机」的陈旧记录。
             try:
-                proc.wait(timeout=3)
+                proc.wait(timeout=4)
             except subprocess.TimeoutExpired:
                 proc.kill()
                 # kill 之后必须再 wait 一次把僵尸收掉，否则句柄还挂着，
@@ -395,14 +395,68 @@ class Recorder:
 # --------------------------------------------------------------------------- #
 # 分段后处理：TS -> MP4 无损重封装
 # --------------------------------------------------------------------------- #
-def remux_to_mp4(ts_path: Path, delete_source: bool = False) -> Optional[Path]:
-    """把已关闭的 TS 分段重封装成 MP4（faststart），失败返回 None。"""
+EMPTY_TS_BYTES = 1024          # 小于这个字节数的 TS 视为没录到内容
+
+
+@dataclass
+class RemuxResult:
+    """TS→MP4 的结果。三态必须分清楚，否则空片段会被当成"待重试的失败"。
+
+    * ``ok``      —— 已产出 MP4（或此前就有的 MP4 复用），可做归档
+    * ``skipped`` —— 无需归档：文件不存在、空片段（已清理）、或清理不掉但已放弃
+    * ``failed``  —— 真失败（ffmpeg 报错、超时、输出为空），``reason`` 带原因
+    """
+
+    status: str
+    mp4: Optional[Path] = None
+    reason: str = ""
+
+    @property
+    def ok(self) -> bool:
+        return self.status == "ok"
+
+
+def _last_error_line(stderr: bytes) -> str:
+    """ffmpeg 用 -loglevel error，stderr 最后一行通常就是真正的错因。"""
+    text = stderr.decode("utf-8", "replace") if stderr else ""
+    for line in reversed([ln.strip() for ln in text.splitlines()]):
+        if line:
+            return _mask(line)[:300]
+    return ""
+
+
+def remux_to_mp4(ts_path: Path, delete_source: bool = False) -> RemuxResult:
+    """把已关闭的 TS 分段重封装成 MP4（faststart）。
+
+    返回值是三态 ``RemuxResult``：空/无效片段按 ``skipped`` 处理并清理，
+    只有真失败才是 ``failed`` 且带 ffmpeg 的最后一行错误，便于定位原因。
+    """
     ts_path = Path(ts_path)
-    if not ts_path.is_file() or ts_path.stat().st_size < 1024:
-        return None
+    if not ts_path.is_file():
+        return RemuxResult("skipped", reason="源文件已不存在")
+    try:
+        size = ts_path.stat().st_size
+    except OSError as exc:
+        return RemuxResult("skipped", reason=f"读取源文件失败：{exc}")
+
+    # 空片段：录制刚开始就被中断留下的残渣。既转不了 MP4 也不该反复重试，
+    # 直接删掉并记为跳过；删不掉（被占用）也只跳过，本次会话不再碰它。
+    if size < EMPTY_TS_BYTES:
+        try:
+            ts_path.unlink()
+            return RemuxResult("skipped", reason="空片段，已清理")
+        except OSError as exc:
+            return RemuxResult("skipped", reason=f"空片段，删除失败（{exc}），已放弃")
+
     mp4 = ts_path.with_suffix(".mp4")
     if mp4.exists() and mp4.stat().st_size > 0:
-        return mp4
+        if delete_source:
+            try:
+                ts_path.unlink()
+            except OSError:
+                pass
+        return RemuxResult("ok", mp4)
+
     creation = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
     cmd = [ffmpeg(), "-hide_banner", "-loglevel", "error", "-y",
            "-i", str(ts_path), "-c", "copy", "-movflags", "+faststart",
@@ -410,16 +464,38 @@ def remux_to_mp4(ts_path: Path, delete_source: bool = False) -> Optional[Path]:
     try:
         r = subprocess.run(cmd, capture_output=True, timeout=120,
                            creationflags=creation)
-    except (subprocess.TimeoutExpired, OSError):
-        return None
-    if r.returncode != 0 or not mp4.is_file() or mp4.stat().st_size == 0:
-        return None
+    except subprocess.TimeoutExpired:
+        _drop_partial(mp4)
+        return RemuxResult("failed", reason="ffmpeg 重封装超时（120 秒）")
+    except OSError as exc:
+        _drop_partial(mp4)
+        return RemuxResult("failed", reason=f"启动 ffmpeg 失败：{exc}")
+
+    if r.returncode != 0:
+        _drop_partial(mp4)
+        detail = _last_error_line(r.stderr)
+        return RemuxResult(
+            "failed",
+            reason=f"ffmpeg 退出码 {r.returncode}" + (f"：{detail}" if detail else ""))
+    if not mp4.is_file() or mp4.stat().st_size == 0:
+        _drop_partial(mp4)
+        detail = _last_error_line(r.stderr)
+        return RemuxResult("failed", reason="未生成有效 MP4" + (f"：{detail}" if detail else ""))
     if delete_source:
         try:
             ts_path.unlink()
         except OSError:
             pass
-    return mp4
+    return RemuxResult("ok", mp4)
+
+
+def _drop_partial(mp4: Path) -> None:
+    """失败时清掉半成品 MP4，免得下次误判成"已有归档"。"""
+    try:
+        if mp4.exists():
+            mp4.unlink()
+    except OSError:
+        pass
 
 
 def probe_duration(path: Path) -> float:
