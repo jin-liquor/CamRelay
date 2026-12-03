@@ -1,6 +1,7 @@
 """CamRelay 主窗口：发送端（录制+推流） / 接收端（观看+回放）双模式。"""
 from __future__ import annotations
 
+import html
 import os
 import shutil
 import threading
@@ -12,13 +13,13 @@ from PyQt5.QtCore import (Qt, QTimer, QThread, pyqtSignal, QDateTime, QSize)
 from PyQt5.QtGui import QFont, QIcon, QColor, QPalette
 from PyQt5.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QGridLayout,
-    QLabel, QLineEdit, QPushButton, QTabWidget, QTextEdit, QFileDialog,
+    QLabel, QLineEdit, QPushButton, QTextEdit, QFileDialog,
     QMessageBox, QGroupBox, QComboBox, QSpinBox, QCheckBox, QSplitter,
-    QListWidget, QListWidgetItem, QFrame, QStatusBar, QDialog, QDialogButtonBox,
-    QFormLayout, QProgressBar,
+    QListWidget, QListWidgetItem, QFrame, QDialog, QDialogButtonBox,
+    QFormLayout, QProgressBar, QStackedWidget, QButtonGroup, QSizePolicy,
 )
 
-from . import APP_NAME, __version__
+from . import APP_NAME, __version__, theme
 from .credentials import (
     AppConfig, ServerCred, load_config, save_config,
     decode_server_key, encode_server_key, new_camcode,
@@ -28,6 +29,7 @@ from .recorder import Recorder, RecordOptions, probe_duration
 from .player import Player, PlayerStats, build_stream_url
 from .storage import Storage
 from .video_widget import VideoWidget
+from .widgets import Card, Console
 from .scheduler import Scheduler, load_schedule, save_schedule, ScheduleConfig
 from .schedule_ui import SchedulePage
 from .control import ControlClient, TriggerWatcher, ControlState
@@ -104,13 +106,13 @@ class ServerKeyDialog(QDialog):
         try:
             c = decode_server_key(text)
         except ValueError as exc:
-            self.info.setText(f"❌ {exc}")
+            self.info.setText(f"× {exc}")
             self.info.setStyleSheet("color:#d9534f")
             return
         self._cred = c
         enc = "已开启" if c.srt_pub_pass else "未开启"
         self.info.setText(
-            f"✅ 服务器 {c.host}:{c.srt_port}（SRT） / {c.rtsp_port}（RTSP）\n"
+            f"√ 服务器 {c.host}:{c.srt_port}（SRT） / {c.rtsp_port}（RTSP）\n"
             f"   加密：{enc}"
             + (f"　备注：{c.name}" if c.name else "")
         )
@@ -159,77 +161,102 @@ class SendPage(QWidget):
 
     # ------------------------------------------------------------------ #
     def _build(self) -> None:
-        lay = QVBoxLayout(self)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(20, 16, 20, 14)
+        outer.setSpacing(12)
 
-        # --- 摄像头选择 ---
-        g_cam = QGroupBox("视频源")
-        gl = QGridLayout(g_cam)
-        gl.addWidget(QLabel("摄像头："), 0, 0)
-        self.cb_video = QComboBox()
-        self.cb_video.setEditable(True)
-        gl.addWidget(self.cb_video, 0, 1, 1, 3)
-        gl.addWidget(QLabel("麦克风："), 1, 0)
-        self.cb_audio = QComboBox()
-        self.cb_audio.setEditable(True)
-        gl.addWidget(self.cb_audio, 1, 1, 1, 3)
+        # ---------------- 运行状态条 ----------------
+        bar = Card()
+        bl = QHBoxLayout()
+        bl.setSpacing(10)
+        self.dot = QLabel("●")
+        self.dot.setStyleSheet(
+            f"font-size:15px;color:{theme.color('fg.subtle')}")
+        bl.addWidget(self.dot)
+        self.lb_state = QLabel("空闲")
+        self.lb_state.setObjectName("bigState")
+        bl.addWidget(self.lb_state)
+        self.lb_elapsed = QLabel("")
+        self.lb_elapsed.setStyleSheet(
+            f"color:{theme.color('fg.muted')};font-family:Consolas,monospace;"
+            f"font-size:12px")
+        bl.addWidget(self.lb_elapsed)
+        bl.addStretch(1)
+        self.btn_start = QPushButton("开始录制")
+        self.btn_start.setObjectName("primary")
+        self.btn_start.setMinimumHeight(36)
+        self.btn_start.clicked.connect(lambda: self.start(auto=False))
+        bl.addWidget(self.btn_start)
+        self.btn_stop = QPushButton("停止")
+        self.btn_stop.setMinimumHeight(36)
+        self.btn_stop.setEnabled(False)
+        self.btn_stop.clicked.connect(self.stop)
+        bl.addWidget(self.btn_stop)
+        bar.body.addLayout(bl)
+        outer.addWidget(bar)
+
+        cols = QHBoxLayout()
+        cols.setSpacing(12)
+        left = QVBoxLayout()
+        left.setSpacing(12)
+        right = QVBoxLayout()
+        right.setSpacing(12)
+        cols.addLayout(left, 1)
+        cols.addLayout(right, 1)
+        outer.addLayout(cols, 1)
+
+        # --- 左 1：视频源 ---
+        g_cam = Card("视频源")
         btn_scan = QPushButton("刷新设备")
         btn_scan.clicked.connect(self.scan_devices)
-        gl.addWidget(btn_scan, 0, 4)
+        g_cam.head_widget(btn_scan)
+        self.cb_video = QComboBox()
+        self.cb_video.setEditable(True)
+        self.cb_audio = QComboBox()
+        self.cb_audio.setEditable(True)
         self.chk_audio = QCheckBox("录制声音")
         self.chk_audio.setChecked(True)
-        gl.addWidget(self.chk_audio, 1, 4)
-        lay.addWidget(g_cam)
+        g_cam.add(self.cb_video)
+        row_a = g_cam.row(self.cb_audio, self.chk_audio)
+        row_a.setStretch(0, 1)
+        left.addWidget(g_cam)
 
-        # --- 录制参数 ---
-        g_rec = QGroupBox("录制")
-        rl = QGridLayout(g_rec)
-        rl.addWidget(QLabel("分辨率："), 0, 0)
-        self.cb_res = QComboBox()
-        self.cb_res.addItems(["640x480", "1280x720", "1920x1080"])
-        self.cb_res.setCurrentText("1280x720")
-        rl.addWidget(self.cb_res, 0, 1)
+        # --- 左 2：远程唤醒 ---
+        g_remote = Card("远程唤醒", "观看端可叫起这台机器")
+        self.dot_remote = g_remote.head_dot()
+        self.chk_remote = QCheckBox("允许观看端远程触发直播")
+        self.chk_remote.setChecked(True)
+        self.chk_remote.setToolTip(
+            "开启后本机常驻轮询云端控制服务；别人在接收端输入你的 CamCode\n"
+            "并点「请求直播」，这台机器就自动开始录制 + 推流。\n"
+            "摄像头平时不用开着，也不用常驻录制。")
+        g_remote.add(self.chk_remote)
+        self.sp_live_limit = QSpinBox()
+        self.sp_live_limit.setRange(1, 180)
+        self.sp_live_limit.setValue(30)
+        self.sp_live_limit.setSuffix(" 分钟")
+        self.sp_live_limit.setToolTip(
+            "被远程触发时自动停止的时间上限，到点自动结束并保留录像。\n"
+            "本地手动开始不受此限制。")
+        self.chk_live_limit = QCheckBox("到时自动停止")
+        self.chk_live_limit.setChecked(True)
+        r1 = g_remote.row(QLabel("单场上限"), self.sp_live_limit, 1,
+                          self.chk_live_limit)
+        r1.setStretch(1, 0)
+        self.lb_remote = QLabel("未启动")
+        self.lb_remote.setObjectName("subtle")
+        self.lb_remote.setWordWrap(True)
+        g_remote.add(self.lb_remote)
+        left.addWidget(g_remote)
+        left.addStretch(1)
 
-        rl.addWidget(QLabel("帧率："), 0, 2)
-        self.cb_fps = QComboBox()
-        self.cb_fps.addItems(["15", "25", "30"])
-        self.cb_fps.setCurrentText("30")
-        rl.addWidget(self.cb_fps, 0, 3)
-
-        rl.addWidget(QLabel("画质 (CRF)："), 1, 0)
-        self.sp_crf = QSpinBox()
-        self.sp_crf.setRange(18, 34)
-        self.sp_crf.setValue(23)
-        self.sp_crf.setToolTip(
-            "只影响本地录像体积与画质，不影响云端流量（流量由「上传码率」决定）。\n"
-            "23 约 300-500 MB/小时（720p 实景），画质接近原始；26 约 220-380 MB/小时。")
-        rl.addWidget(self.sp_crf, 1, 1)
-
-        rl.addWidget(QLabel("分段时长："), 1, 2)
-        self.sp_seg = QSpinBox()
-        self.sp_seg.setRange(1, 360)
-        self.sp_seg.setValue(60)
-        self.sp_seg.setSuffix(" 分钟")
-        rl.addWidget(self.sp_seg, 1, 3)
-
-        rl.addWidget(QLabel("保存目录："), 2, 0)
-        self.ed_dir = QLineEdit()
-        rl.addWidget(self.ed_dir, 2, 1, 1, 2)
-        btn_dir = QPushButton("选择…")
-        btn_dir.clicked.connect(self._pick_dir)
-        rl.addWidget(btn_dir, 2, 3)
-        lay.addWidget(g_rec)
-
-        # --- 推流 ---
-        g_push = QGroupBox("推流（加密 SRT）")
-        pl = QGridLayout(g_push)
+        # --- 右 1：直播到云端 ---
+        g_push = Card("直播到云端")
         self.chk_push = QCheckBox("录制同时推流到云端")
         self.chk_push.setChecked(True)
-        pl.addWidget(self.chk_push, 0, 0, 1, 4)
-
-        # 上传码率 = 云端流量的唯一决定因素。MediaMTX 只转发不转码，所以推流
-        # 码率是多少，云端就往观看端发多少。这里显式给档位，避免用户为了好看
-        # 把码率拉高，月底被流量账单打中。
-        pl.addWidget(QLabel("上传码率："), 1, 0)
+        g_push.add(self.chk_push)
+        # 上传码率 = 云端流量的唯一决定因素。MediaMTX 只转发不转码，
+        # 推流码率多少，云端就往观看端发多少。
         self.cb_bitrate = QComboBox()
         self.cb_bitrate.addItems([
             "600 kbps（省流量，≈290 MB/时）",
@@ -241,115 +268,123 @@ class SendPage(QWidget):
         self.cb_bitrate.setCurrentIndex(2)
         self.cb_bitrate.setToolTip(
             "这就是云端给观看端下发的码率（MediaMTX 只转发不转码）。\n"
-            "按「1 人观看」估算每小时流量：900k ≈ 395 MB/时，\n"
-            "一天连续 8 小时 ≈ 3.2 GB，30 天 ≈ 95 GB。\n"
-            "两个人同时看就是两倍。")
-        pl.addWidget(self.cb_bitrate, 1, 1, 1, 2)
-
+            "按 1 人观看估算：900k ≈ 420 MB/时，一天连续 8 小时 ≈ 3.3 GB，\n"
+            "30 天 ≈ 98 GB。两个人同时看就是两倍。")
+        g_push.add(QLabel("上传码率"))
+        g_push.add(self.cb_bitrate)
         self.lb_traffic = QLabel("")
-        self.lb_traffic.setStyleSheet("color:#8ab4c8")
-        pl.addWidget(self.lb_traffic, 1, 3)
+        self.lb_traffic.setStyleSheet(f"color:{theme.color('accent.fg')}")
+        self.lb_traffic.setWordWrap(True)
+        g_push.add(self.lb_traffic)
+        right.addWidget(g_push)
 
-        pl.addWidget(QLabel("本机 CAM 编码："), 2, 0)
+        # --- 右 2：本机 CamCode ---
+        g_code = Card("本机 CamCode", "接收端靠它找到你")
         self.ed_cam = QLineEdit()
         self.ed_cam.setPlaceholderText("如 K7M2-9QXA")
-        self.ed_cam.setFont(QFont("Consolas", 10))
-        pl.addWidget(self.ed_cam, 2, 1)
+        self.ed_cam.setFont(QFont("Consolas", 12))
+        self.ed_cam.setMinimumHeight(30)
         btn_gen = QPushButton("随机生成")
         btn_gen.clicked.connect(self._gen_cam)
-        pl.addWidget(btn_gen, 2, 2)
         btn_copy = QPushButton("复制")
         btn_copy.clicked.connect(self._copy_cam)
-        pl.addWidget(btn_copy, 2, 3)
-        lay.addWidget(g_push)
-        # 改 CamCode 要让监听跟着换目标
+        g_code.head_widget(btn_copy)
+        g_code.head_widget(btn_gen)
+        g_code.add(self.ed_cam)
+        right.addWidget(g_code)
         self.ed_cam.editingFinished.connect(self._on_cam_edited)
         self.cb_bitrate.currentIndexChanged.connect(self._update_traffic_label)
 
-        # --- 控制按钮 + 状态 ---
-        ctrl = QHBoxLayout()
-        self.btn_start = QPushButton("▶ 开始录制")
-        self.btn_start.setMinimumHeight(38)
-        self.btn_start.clicked.connect(lambda: self.start(auto=False))
-        self.btn_stop = QPushButton("■ 停止")
-        self.btn_stop.setMinimumHeight(38)
-        self.btn_stop.setEnabled(False)
-        self.btn_stop.clicked.connect(self.stop)
-        ctrl.addWidget(self.btn_start)
-        ctrl.addWidget(self.btn_stop)
-        self.lb_state = QLabel("空闲")
-        self.lb_state.setStyleSheet("font-weight:bold")
-        ctrl.addWidget(self.lb_state)
-        ctrl.addStretch(1)
-        lay.addLayout(ctrl)
+        # --- 右 3：录制参数 ---
+        g_rec = Card("录制参数")
+        self.cb_res = QComboBox()
+        self.cb_res.addItems(["640x480", "1280x720", "1920x1080"])
+        self.cb_res.setCurrentText("1280x720")
+        self.cb_fps = QComboBox()
+        self.cb_fps.addItems(["15", "25", "30"])
+        self.cb_fps.setCurrentText("30")
+        rr = g_rec.row(QLabel("分辨率"), self.cb_res, QLabel("帧率"), self.cb_fps)
+        rr.setStretch(1, 1)
+        rr.setStretch(3, 1)
+        self.sp_crf = QSpinBox()
+        self.sp_crf.setRange(18, 34)
+        self.sp_crf.setValue(23)
+        self.sp_crf.setToolTip(
+            "只影响本地录像体积与画质，不影响云端流量"
+            "（流量由「上传码率」决定）。\n"
+            "23 约 300-500 MB/小时（720p 实景），画质接近原始。")
+        self.sp_seg = QSpinBox()
+        self.sp_seg.setRange(1, 360)
+        self.sp_seg.setValue(60)
+        self.sp_seg.setSuffix(" 分钟")
+        rr2 = g_rec.row(QLabel("画质 CRF"), self.sp_crf, QLabel("分段"),
+                        self.sp_seg)
+        rr2.setStretch(1, 1)
+        rr2.setStretch(3, 1)
+        self.ed_dir = QLineEdit()
+        btn_dir = QPushButton("选择…")
+        btn_dir.clicked.connect(self._pick_dir)
+        g_rec.add(QLabel("保存目录"))
+        rd = g_rec.row(self.ed_dir, btn_dir)
+        rd.setStretch(0, 1)
+        right.addWidget(g_rec)
+        right.addStretch(1)
 
-        auto_row = QHBoxLayout()
-        self.chk_follow = QCheckBox("按「定时规则」自动开始 / 停止")
+        # ---------------- 左 3：定时跟随 + 磁盘 ----------------
+        foot = Card("存储与清理", "定时跟随 · 磁盘水位")
+        self.chk_follow = QCheckBox("按定时规则自动开始 / 停止")
         self.chk_follow.setChecked(True)
         self.chk_follow.setToolTip(
-            "勾选后，命中的定时规则会自动开启录制（并按规则决定是否推流）；"
-            "时段结束后自动停止。手动点击开始/停止优先。")
-        auto_row.addWidget(self.chk_follow)
+            "勾选后，命中的定时规则会自动开始录制（并按规则决定是否推流）；"
+            "时段结束后自动停止。手动点击开始 / 停止优先。")
+        foot.add(self.chk_follow)
         self.lb_rule = QLabel("")
-        self.lb_rule.setStyleSheet("color:#9aa3b0")
-        auto_row.addWidget(self.lb_rule, 1)
-        lay.addLayout(auto_row)
+        self.lb_rule.setObjectName("subtle")
+        self.lb_rule.setWordWrap(True)
+        foot.add(self.lb_rule)
+        self.lb_disk = QLabel("磁盘：—")
+        self.lb_disk.setObjectName("subtle")
+        foot.add(self.lb_disk)
+        self.lb_usage = QLabel("")
+        self.lb_usage.setObjectName("subtle")
+        self.lb_usage.setWordWrap(True)
+        foot.add(self.lb_usage)
+        left.addWidget(foot)
 
-        # --- 远程唤醒 ---
-        g_remote = QGroupBox("远程唤醒（观看端可主动叫起这台摄像头）")
-        rml = QGridLayout(g_remote)
-        self.chk_remote = QCheckBox("允许观看端远程触发直播")
-        self.chk_remote.setChecked(True)
-        self.chk_remote.setToolTip(
-            "开启后本机常驻轮询云端控制服务；别人在接收端输入你的 CamCode\n"
-            "并点「请求直播」，这台机器就自动开始录制+推流。\n"
-            "摄像头平时不用开着，也不用常驻录制。")
-        rml.addWidget(self.chk_remote, 0, 0, 1, 3)
-
-        rml.addWidget(QLabel("单场直播上限："), 1, 0)
-        self.sp_live_limit = QSpinBox()
-        self.sp_live_limit.setRange(1, 180)
-        self.sp_live_limit.setValue(30)
-        self.sp_live_limit.setSuffix(" 分钟")
-        self.sp_live_limit.setToolTip(
-            "被远程触发时自动停止的时间上限，到点自动结束并保留录像。\n"
-            "本地手动开始不受此限制。")
-        rml.addWidget(self.sp_live_limit, 1, 1)
-        self.chk_live_limit = QCheckBox("到时自动停止")
-        self.chk_live_limit.setChecked(True)
-        rml.addWidget(self.chk_live_limit, 1, 2)
-
-        self.lb_remote = QLabel("远程唤醒：未启动")
-        self.lb_remote.setStyleSheet("color:#9aa3b0")
-        rml.addWidget(self.lb_remote, 2, 0, 1, 4)
-        lay.addWidget(g_remote)
-        # 勾选状态一变就立即生效，不用重启软件
         self.chk_remote.toggled.connect(self._on_remote_toggled)
 
-        disk_row = QHBoxLayout()
-        self.lb_disk = QLabel("磁盘：—")
-        self.lb_disk.setFont(QFont("Consolas", 9))
-        self.lb_disk.setStyleSheet("color:#9aa3b0")
-        disk_row.addWidget(self.lb_disk)
-        self.lb_usage = QLabel("")
-        self.lb_usage.setFont(QFont("Consolas", 9))
-        self.lb_usage.setStyleSheet("color:#9aa3b0")
-        disk_row.addWidget(self.lb_usage, 1)
-        lay.addLayout(disk_row)
-
-        # --- 日志 ---
-        self.log = QTextEdit()
-        self.log.setReadOnly(True)
-        self.log.setFont(QFont("Consolas", 8))
-        self.log.setMaximumHeight(180)
-        # 只保留最近 800 行：断流重连会刷日志，不设上限会把界面拖卡
-        self.log.document().setMaximumBlockCount(800)
-        lay.addWidget(self.log)
-
-        # 磁盘/用量显示刷新（不在录制时也更新）
+        self._ui_timer = QTimer(self)
+        self._ui_timer.timeout.connect(self._update_elapsed)
+        self._ui_timer.start(1000)
         self._disk_timer = QTimer(self)
         self._disk_timer.timeout.connect(self._update_disk)
         self._disk_timer.start(10000)
+
+    def _update_elapsed(self) -> None:
+        if self.recorder is not None and self._started_at:
+            sec = int(time.time() - self._started_at)
+            h, rem = divmod(sec, 3600)
+            m, s = divmod(rem, 60)
+            self.lb_elapsed.setText(f"已录制 {h:02d}:{m:02d}:{s:02d}")
+        elif self.lb_elapsed.text():
+            self.lb_elapsed.setText("")
+
+    def refresh_colors(self) -> None:
+        """换主题后重刷按颜色写死的提示。"""
+        self.lb_traffic.setStyleSheet(f"color:{theme.color('accent.fg')}")
+        self.lb_elapsed.setStyleSheet(
+            f"color:{theme.color('fg.muted')};font-family:Consolas,monospace;"
+            f"font-size:12px")
+        self.lb_disk.setStyleSheet(f"color:{theme.color('fg.subtle')}")
+        self.lb_usage.setStyleSheet(f"color:{theme.color('fg.subtle')}")
+        self.lb_rule.setStyleSheet(f"color:{theme.color('fg.subtle')}")
+        if self.recorder is None:
+            self._apply_state("idle", self.lb_state.text() or "空闲")
+        remote = self.lb_remote.text()
+        col = theme.color("success.fg") if remote.startswith("监听中") \
+            else theme.color("fg.subtle")
+        self.lb_remote.setStyleSheet(f"color:{col}")
+        self.dot_remote.setStyleSheet(f"font-size:12px;color:{col}")
 
     # ------------------------------------------------------------------ #
     def _pick_dir(self) -> None:
@@ -615,19 +650,21 @@ class SendPage(QWidget):
         self.state_signal.emit(st, msg)
 
     def _apply_state(self, st: str, msg: str) -> None:
+        key = {"recording": "success.fg", "reconnecting": "attention.fg",
+               "error": "danger.fg"}.get(st, "fg.muted")
+        col = theme.color(key)
         self.lb_state.setText(f"{msg}")
-        color = {"recording": "#3c9d5c", "reconnecting": "#d9a441",
-                 "error": "#d9534f", "stopped": "#888"}.get(st, "#888")
-        self.lb_state.setStyleSheet(f"font-weight:bold;color:{color}")
+        self.lb_state.setStyleSheet(f"color:{col}")
+        self.dot.setStyleSheet(f"font-size:15px;color:{col}")
 
     def _apply_remote_status(self, text: str) -> None:
-        self.lb_remote.setText(f"远程唤醒：{text}")
-        self.lb_remote.setStyleSheet("color:#d9a441")
+        self.lb_remote.setText(text)
+        col = theme.color("attention.fg")
+        self.lb_remote.setStyleSheet(f"color:{col}")
+        self.dot_remote.setStyleSheet(f"font-size:12px;color:{col}")
 
     def _append_log(self, s: str) -> None:
-        self.log.append(s)
-        sb = self.log.verticalScrollBar()
-        sb.setValue(sb.maximum())
+        self.app.console.append("send", s)
 
     def stop(self) -> None:
         if self.recorder:
@@ -641,8 +678,8 @@ class SendPage(QWidget):
             self._remote_timer = None
         self._reap_segments()
         self.set_busy(False)
-        self.lb_state.setText("已停止")
-        self.lb_state.setStyleSheet("font-weight:bold;color:#888")
+        self._apply_state("stopped", "已停止")
+        self.lb_elapsed.setText("")
         self._append_log("[ui] 已停止")
 
     # ------------------------------------------------------------------ #
@@ -673,8 +710,10 @@ class SendPage(QWidget):
             self.stop_remote_watch("已关闭")
             return
         if cred is None or not is_valid_camcode(cam):
-            self.lb_remote.setText("远程唤醒：需要先填服务器密钥和有效 CamCode")
-            self.lb_remote.setStyleSheet("color:#d9a441")
+            self.lb_remote.setText("需要先填服务器密钥和有效 CamCode")
+            col = theme.color("attention.fg")
+            self.lb_remote.setStyleSheet(f"color:{col}")
+            self.dot_remote.setStyleSheet(f"font-size:12px;color:{col}")
             return
         if self._watcher and self._watcher.camcode == cam \
                 and self._watcher.identity == (cred.host, cred.ctrl_port,
@@ -687,8 +726,10 @@ class SendPage(QWidget):
             on_error=self._on_remote_error,
         )
         self._watcher.start()
-        self.lb_remote.setText(f"远程唤醒：监听中（{cam}）")
-        self.lb_remote.setStyleSheet("color:#3c9d5c")
+        self.lb_remote.setText(f"监听中（{cam}）")
+        col = theme.color("success.fg")
+        self.lb_remote.setStyleSheet(f"color:{col}")
+        self.dot_remote.setStyleSheet(f"font-size:12px;color:{col}")
         self._append_log(f"[remote] 开始监听云端命令 camcode={cam}")
 
     def stop_remote_watch(self, text: str = "已停止") -> None:
@@ -696,8 +737,10 @@ class SendPage(QWidget):
             self._watcher.stop()
             self._watcher = None
         if text:
-            self.lb_remote.setText(f"远程唤醒：{text}")
-            self.lb_remote.setStyleSheet("color:#9aa3b0")
+            self.lb_remote.setText(text)
+            col = theme.color("fg.subtle")
+            self.lb_remote.setStyleSheet(f"color:{col}")
+            self.dot_remote.setStyleSheet(f"font-size:12px;color:{col}")
 
     def _on_remote_toggled(self, on: bool) -> None:
         if on:
@@ -712,7 +755,7 @@ class SendPage(QWidget):
 
     def _on_remote_error(self, msg: str) -> None:
         # 后台线程 → 只发信号，不碰控件
-        self.remote_status.emit(f"⚠ {msg}")
+        self.remote_status.emit(f"! {msg}")
 
     def _on_remote_command(self, cmd: dict) -> None:
         """后台线程收到命令 → 丢回主线程执行。"""
@@ -828,24 +871,56 @@ class ViewPage(QWidget):
         self.remote_state.connect(self._apply_remote_state)
 
     def _build(self) -> None:
-        lay = QVBoxLayout(self)
+        outer = QHBoxLayout(self)
+        outer.setContentsMargins(20, 16, 20, 14)
+        outer.setSpacing(14)
 
-        top = QHBoxLayout()
-        top.addWidget(QLabel("CamCode："))
+        left = QVBoxLayout()
+        left.setSpacing(10)
+
+        statebar = Card()
+        sl = QHBoxLayout()
+        sl.setSpacing(10)
+        self.dot = QLabel("●")
+        self.dot.setStyleSheet(
+            f"font-size:15px;color:{theme.color('fg.subtle')}")
+        sl.addWidget(self.dot)
+        self.lb_state = QLabel("未连接")
+        self.lb_state.setObjectName("bigState")
+        sl.addWidget(self.lb_state)
+        sl.addStretch(1)
+        self.lb_stats = QLabel("")
+        self.lb_stats.setStyleSheet(
+            f"color:{theme.color('fg.muted')};font-family:Consolas,monospace")
+        sl.addWidget(self.lb_stats)
+        self.chk_audio = QCheckBox("播放声音")
+        self.chk_audio.setChecked(True)
+        sl.addWidget(self.chk_audio)
+        statebar.body.addLayout(sl)
+        left.addWidget(statebar)
+
+        self.video = VideoWidget()
+        left.addWidget(self.video, 1)
+        outer.addLayout(left, 1)
+
+        side = QWidget()
+        side.setFixedWidth(292)
+        sv = QVBoxLayout(side)
+        sv.setContentsMargins(0, 0, 0, 0)
+        sv.setSpacing(12)
+
+        g_conn = Card("连接")
         self.ed_cam = QLineEdit()
-        self.ed_cam.setPlaceholderText("K7M2-9QXA")
-        self.ed_cam.setFont(QFont("Consolas", 11))
-        self.ed_cam.setMaximumWidth(180)
-        top.addWidget(self.ed_cam)
+        self.ed_cam.setPlaceholderText("对方 CamCode，如 K7M2-9QXA")
+        self.ed_cam.setFont(QFont("Consolas", 12))
+        self.ed_cam.setMinimumHeight(30)
+        g_conn.add(self.ed_cam)
 
-        top.addWidget(QLabel("协议："))
         self.cb_proto = QComboBox()
         # RTSP 放第一位：实测 SRT(UDP) 在本机拉流只有 16fps 且丢包花屏，
         # RTSP/TCP 有反压不丢包、稳定 25-28fps。SRT 只在必须穿 UDP 时用。
-        self.cb_proto.addItems(["RTSP（推荐·稳定）", "SRT（低延迟·加密）", "HLS（最抗丢包）"])
-        top.addWidget(self.cb_proto)
-
-        top.addWidget(QLabel("预览："))
+        self.cb_proto.addItems(["RTSP（推荐·稳定）", "SRT（低延迟·加密）",
+                                "HLS（最抗丢包）"])
         self.cb_preview = QComboBox()
         # 预览尺寸越小，解码与管道拷贝越省，卡顿越少；不影响录像与对方上传。
         self.cb_preview.addItems([
@@ -856,74 +931,55 @@ class ViewPage(QWidget):
         self.cb_preview.setToolTip(
             "只影响你这边显示的清晰度，不影响云端流量，也不影响对方录像。\n"
             "画面卡顿时往下调一档。")
-        top.addWidget(self.cb_preview)
+        rp = g_conn.row(QLabel("协议"), self.cb_proto)
+        rp.setStretch(1, 1)
+        rq = g_conn.row(QLabel("预览"), self.cb_preview)
+        rq.setStretch(1, 1)
 
-        self.btn_play = QPushButton("▶ 观看")
+        self.btn_play = QPushButton("观看")
+        self.btn_play.setObjectName("primary")
         self.btn_play.setMinimumHeight(34)
         self.btn_play.clicked.connect(self.start)
-        top.addWidget(self.btn_play)
-        self.btn_stop = QPushButton("■ 停止")
+        self.btn_stop = QPushButton("停止")
         self.btn_stop.setMinimumHeight(34)
         self.btn_stop.setEnabled(False)
         self.btn_stop.clicked.connect(self.stop)
-        top.addWidget(self.btn_stop)
-        top.addStretch(1)
-        lay.addLayout(top)
+        rb = g_conn.row(self.btn_play, self.btn_stop)
+        rb.setStretch(0, 1)
+        rb.setStretch(1, 1)
+        sv.addWidget(g_conn)
 
-        # --- 远程唤醒：叫对方机器开摄像头 ---
-        rrow = QHBoxLayout()
-        rrow.addWidget(QLabel("远程唤醒："))
-        self.btn_wake = QPushButton("📡 请求对方开播")
-        self.btn_wake.setMinimumHeight(30)
+        g_wake = Card("远程唤醒", "叫对方开播")
+        self.dot_remote = g_wake.head_dot()
+        self.btn_wake = QPushButton("请求对方开播")
+        self.btn_wake.setMinimumHeight(32)
         self.btn_wake.setToolTip(
             "对方软件只需处于打开状态（摄像头不用开）。\n"
-            "点击后云服务器会把命令投递给对方，它自己开始录制+推流，\n"
+            "点击后云服务器会把命令投递给对方，它自己开始录制 + 推流，\n"
             "到达时长上限会自动停止。")
         self.btn_wake.clicked.connect(self.request_live)
-        rrow.addWidget(self.btn_wake)
-
+        g_wake.add(self.btn_wake)
         self.sp_wake_min = QSpinBox()
         self.sp_wake_min.setRange(1, 180)
         self.sp_wake_min.setValue(30)
         self.sp_wake_min.setSuffix(" 分钟")
-        rrow.addWidget(self.sp_wake_min)
-
-        self.btn_wake_stop = QPushButton("⏹ 请求停止")
+        rw1 = g_wake.row(QLabel("开播时长"), self.sp_wake_min)
+        rw1.setStretch(1, 1)
+        self.btn_wake_stop = QPushButton("请求停止")
         self.btn_wake_stop.setMinimumHeight(30)
         self.btn_wake_stop.clicked.connect(self.request_stop)
-        rrow.addWidget(self.btn_wake_stop)
-
+        g_wake.add(self.btn_wake_stop)
         self.lb_remote = QLabel("对方状态：未知")
-        self.lb_remote.setStyleSheet("color:#9aa3b0")
-        rrow.addWidget(self.lb_remote, 1)
-        lay.addLayout(rrow)
+        self.lb_remote.setObjectName("subtle")
+        self.lb_remote.setWordWrap(True)
+        g_wake.add(self.lb_remote)
+        sv.addWidget(g_wake)
+        sv.addStretch(1)
+        outer.addWidget(side)
 
         # 对方状态轮询（只在用户点过唤醒后才开，省请求）
         self._remote_poll = QTimer(self)
         self._remote_poll.timeout.connect(self._refresh_remote_state)
-
-        self.video = VideoWidget()
-        lay.addWidget(self.video, 1)
-
-        bottom = QHBoxLayout()
-        self.lb_state = QLabel("未连接")
-        self.lb_state.setStyleSheet("font-weight:bold")
-        bottom.addWidget(self.lb_state)
-        bottom.addStretch(1)
-        self.lb_stats = QLabel("")
-        self.lb_stats.setFont(QFont("Consolas", 9))
-        bottom.addWidget(self.lb_stats)
-        self.chk_audio = QCheckBox("播放声音")
-        self.chk_audio.setChecked(True)
-        bottom.addWidget(self.chk_audio)
-        lay.addLayout(bottom)
-
-        self.log = QTextEdit()
-        self.log.setReadOnly(True)
-        self.log.setFont(QFont("Consolas", 8))
-        self.log.setMaximumHeight(120)
-        self.log.document().setMaximumBlockCount(400)
-        lay.addWidget(self.log)
 
     # ------------------------------------------------------------------ #
     def set_busy(self, busy: bool) -> None:
@@ -990,13 +1046,16 @@ class ViewPage(QWidget):
         self.state_signal.emit(st, msg)
 
     def _apply_state(self, st: str, msg: str) -> None:
-        color = {"playing": "#3c9d5c", "connecting": "#d9a441",
-                 "reconnecting": "#d9a441", "error": "#d9534f"}.get(st, "#888")
+        key = {"playing": "success.fg", "connecting": "attention.fg",
+               "reconnecting": "attention.fg",
+               "error": "danger.fg"}.get(st, "fg.muted")
+        col = theme.color(key)
         self.lb_state.setText(msg)
-        self.lb_state.setStyleSheet(f"font-weight:bold;color:{color}")
+        self.lb_state.setStyleSheet(f"color:{col}")
+        self.dot.setStyleSheet(f"font-size:15px;color:{col}")
 
     def _append_log(self, s: str) -> None:
-        self.log.append(s)
+        self.app.console.append("view", s)
 
     # ------------------------------------------------------------------ #
     # 远程唤醒（向云端投递 trigger/stop，由对方机器自己开播）
@@ -1036,13 +1095,17 @@ class ViewPage(QWidget):
         self.btn_wake.setEnabled(True)
         if ok:
             self.lb_remote.setText("对方状态：命令已投递，等待对方开播…")
-            self.lb_remote.setStyleSheet("color:#d9a441")
+            col = theme.color("attention.fg")
+            self.lb_remote.setStyleSheet(f"color:{col}")
+            self.dot_remote.setStyleSheet(f"font-size:12px;color:{col}")
             self._append_log("[remote] 命令已送达云端（对方会自己开摄像头）")
             self._remote_poll.start(3000)
             QTimer.singleShot(6000, self._refresh_remote_state)
         else:
             self.lb_remote.setText("对方状态：云端控制服务不可达")
-            self.lb_remote.setStyleSheet("color:#d9534f")
+            col = theme.color("danger.fg")
+            self.lb_remote.setStyleSheet(f"color:{col}")
+            self.dot_remote.setStyleSheet(f"font-size:12px;color:{col}")
             self._append_log("[remote] 投递失败 —— 检查 8443 端口与网络")
 
     def _refresh_remote_state(self) -> None:
@@ -1060,26 +1123,41 @@ class ViewPage(QWidget):
     def _apply_remote_state(self, st) -> None:
         if st is None:
             self.lb_remote.setText("对方状态：云端不可达")
-            self.lb_remote.setStyleSheet("color:#d9534f")
+            col = theme.color("danger.fg")
+            self.lb_remote.setStyleSheet(f"color:{col}")
+            self.dot_remote.setStyleSheet(f"font-size:12px;color:{col}")
             return
         text = st.describe() if isinstance(st, ControlState) else str(st)
         self.lb_remote.setText(f"对方状态：{text}")
         live = isinstance(st, ControlState) and st.is_live
         if live:
-            self.lb_remote.setStyleSheet("color:#3c9d5c")
+            col = theme.color("success.fg")
+            self.lb_remote.setStyleSheet(f"color:{col}")
+            self.dot_remote.setStyleSheet(f"font-size:12px;color:{col}")
             # 对方已经在推流了 —— 直接开始播放，别让用户再找按钮
             if self.player is None and not self._auto_played:
                 self._auto_played = True
                 self._append_log("[remote] 对方已开播 —— 自动开始播放")
                 QTimer.singleShot(1500, self._auto_play)
         else:
-            self.lb_remote.setStyleSheet("color:#9aa3b0")
+            col = theme.color("fg.muted")
+            self.lb_remote.setStyleSheet(f"color:{col}")
+            self.dot_remote.setStyleSheet(f"font-size:12px;color:{col}")
             # 云端说对方已经不在播了，但我们还在拉流重连 —— 立刻收手。
             # 否则就是对着一条不存在的流无限 404，日志刷屏、白烧 CPU。
             if self.player is not None:
                 self._append_log("[remote] 对方已停止直播 —— 结束本地播放")
                 self.stop()
             self._auto_played = False           # 对方已停，下次还能自动播
+
+    def refresh_colors(self) -> None:
+        self.lb_stats.setStyleSheet(
+            f"color:{theme.color('fg.muted')};font-family:Consolas,monospace")
+        if self.player is None:
+            self._apply_state("idle", self.lb_state.text() or "未连接")
+        col = theme.color("fg.subtle")
+        self.lb_remote.setStyleSheet(f"color:{col}")
+        self.dot_remote.setStyleSheet(f"font-size:12px;color:{col}")
 
     def _auto_play(self) -> None:
         if self.player is not None:
@@ -1114,42 +1192,63 @@ class LibraryPage(QWidget):
         self.info_signal.connect(self.lb_info.setText)
 
     def _build(self) -> None:
-        lay = QVBoxLayout(self)
-        top = QHBoxLayout()
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(20, 16, 20, 14)
+        outer.setSpacing(12)
+
+        top = Card()
+        tl = QHBoxLayout()
+        tl.setSpacing(9)
         self.ed_dir = QLineEdit()
         self.ed_dir.setReadOnly(True)
-        top.addWidget(QLabel("目录："))
-        top.addWidget(self.ed_dir, 1)
+        tl.addWidget(self.ed_dir, 1)
         btn = QPushButton("刷新")
         btn.clicked.connect(self.refresh)
-        top.addWidget(btn)
-        btn_open = QPushButton("用资源管理器打开")
+        tl.addWidget(btn)
+        btn_open = QPushButton("打开目录")
         btn_open.clicked.connect(self._open_folder)
-        top.addWidget(btn_open)
-        lay.addLayout(top)
+        tl.addWidget(btn_open)
+        top.body.addLayout(tl)
+        outer.addWidget(top)
 
         split = QSplitter(Qt.Horizontal)
+        split.setChildrenCollapsible(False)
+        split.setHandleWidth(10)
+
+        left = QWidget()
+        ll = QVBoxLayout(left)
+        ll.setContentsMargins(0, 0, 0, 0)
+        ll.setSpacing(8)
+        cap = QLabel("录像文件（双击播放）")
+        cap.setObjectName("cardTitle")
+        ll.addWidget(cap)
         self.list = QListWidget()
         self.list.itemDoubleClicked.connect(lambda _: self.play_selected())
-        split.addWidget(self.list)
+        ll.addWidget(self.list, 1)
+        split.addWidget(left)
 
         right = QWidget()
         rl = QVBoxLayout(right)
+        rl.setContentsMargins(0, 0, 0, 0)
+        rl.setSpacing(8)
         self.video = VideoWidget()
         rl.addWidget(self.video, 1)
         ctrl = QHBoxLayout()
-        self.btn_play = QPushButton("▶ 播放选中")
+        ctrl.setSpacing(8)
+        self.btn_play = QPushButton("播放选中")
+        self.btn_play.setObjectName("primary")
         self.btn_play.clicked.connect(self.play_selected)
         ctrl.addWidget(self.btn_play)
-        self.btn_stop = QPushButton("■ 停止")
+        self.btn_stop = QPushButton("停止")
         self.btn_stop.clicked.connect(self.stop)
         ctrl.addWidget(self.btn_stop)
         self.lb_info = QLabel("")
+        self.lb_info.setObjectName("subtle")
         ctrl.addWidget(self.lb_info, 1)
         rl.addLayout(ctrl)
         split.addWidget(right)
-        split.setSizes([340, 780])
-        lay.addWidget(split, 1)
+        split.setSizes([356, 744])
+        outer.addWidget(split, 1)
 
     def set_dir(self, d: str) -> None:
         self.ed_dir.setText(d)
@@ -1216,6 +1315,10 @@ class MainWindow(QMainWindow):
         self._build()
         self._start_scheduler()
 
+    def showEvent(self, ev) -> None:
+        super().showEvent(ev)
+        theme.apply_titlebar(self)
+
     def _start_scheduler(self) -> None:
         self._scheduler = Scheduler(
             self.schedule,
@@ -1231,42 +1334,139 @@ class MainWindow(QMainWindow):
 
     def _build(self) -> None:
         central = QWidget()
+        central.setObjectName("root")
         self.setCentralWidget(central)
-        lay = QVBoxLayout(central)
+        root = QVBoxLayout(central)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(0)
 
-        # 顶部：服务器密钥
-        top = QHBoxLayout()
+        # ---------------- 顶栏 ----------------
+        header = QFrame()
+        header.setObjectName("header")
+        hl = QHBoxLayout(header)
+        hl.setContentsMargins(18, 10, 12, 10)
+        hl.setSpacing(10)
+        brand = QLabel("CamRelay")
+        brand.setObjectName("brand")
+        hl.addWidget(brand)
+        ver = QLabel(f"v{__version__}")
+        ver.setObjectName("subtle")
+        hl.addWidget(ver)
+        hl.addSpacing(12)
         self.lb_server = QLabel("未配置服务器")
-        self.lb_server.setFont(QFont("Microsoft YaHei", 10))
-        top.addWidget(self.lb_server, 1)
+        hl.addWidget(self.lb_server)
+        hl.addStretch(1)
         btn_key = QPushButton("服务器密钥…")
         btn_key.clicked.connect(self.edit_server_key)
-        top.addWidget(btn_key)
-        lay.addLayout(top)
+        hl.addWidget(btn_key)
+        self.btn_theme = QPushButton("")
+        self.btn_theme.setFixedWidth(38)
+        self.btn_theme.clicked.connect(self.toggle_theme)
+        hl.addWidget(self.btn_theme)
+        root.addWidget(header)
 
-        self.tabs = QTabWidget()
+        # ---------------- 侧栏 + 页面栈 ----------------
+        body = QHBoxLayout()
+        body.setContentsMargins(0, 0, 0, 0)
+        body.setSpacing(0)
+
+        sidebar = QFrame()
+        sidebar.setObjectName("sidebar")
+        sidebar.setFixedWidth(184)
+        sl = QVBoxLayout(sidebar)
+        sl.setContentsMargins(10, 14, 10, 12)
+        sl.setSpacing(3)
+
+        self.nav_group = QButtonGroup(self)
+        self.nav_group.setExclusive(True)
+        self._navs: list[QPushButton] = []
+        for idx, txt in enumerate(("录制 · 直播", "观看 · 回放",
+                                   "定时规则", "录像文件")):
+            b = QPushButton(f"    {txt}")
+            b.setObjectName("nav")
+            b.setIcon(theme.nav_icon(idx))
+            b.setIconSize(QSize(16, 16))
+            b.setCheckable(True)
+            b.setMinimumHeight(34)
+            b.setCursor(Qt.PointingHandCursor)
+            self.nav_group.addButton(b, idx)
+            sl.addWidget(b)
+            self._navs.append(b)
+        self.nav_group.buttonClicked.connect(
+            lambda b: self._set_page(self.nav_group.id(b)))
+        sl.addStretch(1)
+        self.lb_side = QLabel("")
+        self.lb_side.setObjectName("subtle")
+        self.lb_side.setWordWrap(True)
+        sl.addWidget(self.lb_side)
+        body.addWidget(sidebar)
+
+        center = QVBoxLayout()
+        center.setContentsMargins(0, 0, 0, 0)
+        center.setSpacing(0)
         self.send_page = SendPage(self)
         self.view_page = ViewPage(self)
         self.schedule_page = SchedulePage(self)
         self.lib_page = LibraryPage(self)
-        self.tabs.addTab(self.send_page, "发送端 · 录制推流")
-        self.tabs.addTab(self.view_page, "接收端 · 观看")
-        self.tabs.addTab(self.schedule_page, "定时规则")
-        self.tabs.addTab(self.lib_page, "录像回放")
-        lay.addWidget(self.tabs, 1)
+        self.stack = QStackedWidget()
+        self.stack.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        for w in (self.send_page, self.view_page,
+                  self.schedule_page, self.lib_page):
+            self.stack.addWidget(w)
+        center.addWidget(self.stack, 1)
+        self.console = Console()
+        center.addWidget(self.console)
+        body.addLayout(center, 1)
+        root.addLayout(body, 1)
 
         # 定时规则被改动后立刻重新判定一次，不用等 20 秒轮询
         self.schedule_page.changed.connect(self._on_schedule_edited)
 
-        self.status = QStatusBar()
-        self.setStatusBar(self.status)
-
+        self._set_page(0)
         self._refresh_server_label()
-        self._apply_config_to_ui()
+        self._refresh_theme_button()
+        theme.apply_titlebar(self)
 
         self._clock = QTimer(self)
         self._clock.timeout.connect(self._tick)
         self._clock.start(1000)
+
+    # ------------------------------------------------------------------ #
+    def _set_page(self, idx: int) -> None:
+        idx = max(0, min(idx, self.stack.count() - 1))
+        self.stack.setCurrentIndex(idx)
+        for i, b in enumerate(self._navs):
+            b.setChecked(i == idx)
+            b.setIcon(theme.nav_icon(
+                i, "fg.default" if i == idx else "fg.muted"))
+        names = ["录制 · 直播", "观看 · 回放", "定时规则", "录像文件"]
+        self.console.lb_title.setText(f"运行日志 · {names[idx]}")
+        if idx == 3:
+            self.lib_page.set_dir(self.send_page.ed_dir.text()
+                                  or self.cfg.record_dir)
+
+    def _refresh_theme_button(self) -> None:
+        dark = theme.current() == "dark"
+        self.btn_theme.setText("")
+        self.btn_theme.setIcon(theme.theme_icon("sun" if dark else "moon"))
+        self.btn_theme.setIconSize(QSize(16, 16))
+        self.btn_theme.setToolTip(
+            "切换到亮色主题" if dark else "切换到暗色主题")
+
+    def toggle_theme(self) -> None:
+        target = "light" if theme.current() == "dark" else "dark"
+        theme.apply_theme(QApplication.instance(), target)
+        self.cfg.extra["theme"] = target
+        try:
+            save_config(self.cfg)
+        except OSError:
+            pass
+        self._refresh_theme_button()
+        self._refresh_server_label()
+        self.send_page.refresh_colors()
+        self.view_page.refresh_colors()
+        self.schedule_page.refresh_colors()
+        theme.apply_titlebar(self)
 
     def _on_schedule_edited(self) -> None:
         """规则改了：同步到调度器并立即重判。"""
@@ -1309,15 +1509,20 @@ class MainWindow(QMainWindow):
 
     def _refresh_server_label(self) -> None:
         c = self.cfg.cred()
+        base = (f"background:{theme.color('canvas.subtle')};"
+                f"border:1px solid {theme.color('border.default')};"
+                f"border-radius:10px;padding:2px 10px;font-size:12px")
         if c:
-            self.lb_server.setText(
-                f"服务器：{c.host}:{c.srt_port}（SRT 加密）"
-                + ("　🔒 加密" if c.srt_pub_pass else "　⚠ 无口令")
-            )
-            self.lb_server.setStyleSheet("color:#3c9d5c")
+            lock = "√ 加密" if c.srt_pub_pass else "! 无口令"
+            self.lb_server.setText(f"{c.host}:{c.srt_port}（SRT）　{lock}")
+            self.lb_server.setStyleSheet(
+                f"color:{theme.color('success.fg')};{base}")
+            self.lb_side.setText(f"云端\n{c.host}")
         else:
-            self.lb_server.setText("未配置服务器 —— 点右侧按钮粘贴 ServerKey")
-            self.lb_server.setStyleSheet("color:#d9a441")
+            self.lb_server.setText(
+                "未配置服务器 —— 点右侧按钮粘贴 ServerKey")
+            self.lb_server.setStyleSheet(
+                f"color:{theme.color('attention.fg')};{base}")
 
     def edit_server_key(self) -> None:
         dlg = ServerKeyDialog(self, self.cfg.cred())
@@ -1332,7 +1537,7 @@ class MainWindow(QMainWindow):
         self.cfg.server_key = text
         save_config(self.cfg)
         self._refresh_server_label()
-        self.status.showMessage("服务器密钥已保存（本机加密）", 4000)
+        self.console.append("app", "服务器密钥已保存（本机加密）")
 
     def _tick(self) -> None:
         # 定期把 CamCode/参数落盘，避免用户忘了设置

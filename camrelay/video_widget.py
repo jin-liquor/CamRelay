@@ -6,6 +6,8 @@ from PyQt5.QtCore import Qt, QRect
 from PyQt5.QtGui import QImage, QPainter, QColor, QFont
 from PyQt5.QtWidgets import QWidget, QSizePolicy
 
+from . import theme
+
 
 class VideoWidget(QWidget):
     """按比例缩放绘制一帧 RGB 图像，黑边留白居中。"""
@@ -21,6 +23,7 @@ class VideoWidget(QWidget):
         self.setMinimumSize(320, 180)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self.setAttribute(Qt.WA_OpaquePaintEvent, True)
+        theme.register(self.update)          # 切主题时重画底色与占位文字
 
     def set_frame(self, arr: np.ndarray, w: int, h: int) -> None:
         # arr 是 rgb24，必须 contiguous，否则 QImage 会画歪
@@ -38,9 +41,10 @@ class VideoWidget(QWidget):
 
     def paintEvent(self, ev):
         p = QPainter(self)
-        p.fillRect(self.rect(), QColor(16, 18, 22))
+        # 视频区永远是黑的（亮色主题下也不刺眼），只有占位文字跟主题走
+        p.fillRect(self.rect(), QColor(theme.color("video.bg", "#000000")))
         if self._img is None or self._img.isNull():
-            p.setPen(QColor(120, 128, 140))
+            p.setPen(QColor(theme.color("fg.subtle", "#8c959f")))
             f = QFont()
             f.setPointSize(13)
             p.setFont(f)

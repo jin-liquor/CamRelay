@@ -53,30 +53,20 @@ def _enable_crash_log() -> None:
         pass
 
 
-def _dark_palette(app: QApplication) -> None:
-    """深色主题：看监控画面不刺眼，长时间挂着更舒服。"""
-    from PyQt5.QtGui import QColor, QPalette
-    app.setStyle("Fusion")
-    p = QPalette()
-    bg = QColor(30, 33, 38)
-    base = QColor(24, 26, 30)
-    txt = QColor(226, 230, 236)
-    accent = QColor(58, 130, 190)
-    p.setColor(QPalette.Window, bg)
-    p.setColor(QPalette.WindowText, txt)
-    p.setColor(QPalette.Base, base)
-    p.setColor(QPalette.AlternateBase, QColor(38, 41, 47))
-    p.setColor(QPalette.ToolTipBase, bg)
-    p.setColor(QPalette.ToolTipText, txt)
-    p.setColor(QPalette.Text, txt)
-    p.setColor(QPalette.Button, QColor(45, 49, 56))
-    p.setColor(QPalette.ButtonText, txt)
-    p.setColor(QPalette.BrightText, QColor(255, 100, 100))
-    p.setColor(QPalette.Highlight, accent)
-    p.setColor(QPalette.HighlightedText, QColor(255, 255, 255))
-    p.setColor(QPalette.Disabled, QPalette.Text, QColor(120, 126, 136))
-    p.setColor(QPalette.Disabled, QPalette.ButtonText, QColor(120, 126, 136))
-    app.setPalette(p)
+def _saved_theme() -> str:
+    """上次选的主题。读失败就当作暗色 —— 监控场景默认不刺眼。"""
+    try:
+        from camrelay.credentials import load_config
+        name = str(load_config().extra.get("theme") or "")
+        return name if name in ("dark", "light") else "dark"
+    except Exception:
+        return "dark"
+
+
+def _apply_theme(app: QApplication) -> None:
+    """GitHub 风格明/暗主题（见 camrelay/theme.py）。"""
+    from camrelay import theme
+    theme.apply_theme(app, _saved_theme())
 
 
 def main() -> int:
@@ -87,7 +77,13 @@ def main() -> int:
     app = QApplication(sys.argv)
     app.setApplicationName("CamRelay")
     app.setFont(QFont("Microsoft YaHei UI", 9))
-    _dark_palette(app)
+    _apply_theme(app)
+    # 窗口/任务栏图标：运行时现画，源码运行与打包运行一致
+    try:
+        from camrelay import appicon
+        app.setWindowIcon(appicon.icon())
+    except Exception:
+        pass
 
     # 上次若被强杀（Qt 崩溃 / 任务管理器结束），它拉起的 ffmpeg 会变成孤儿
     # 继续独占摄像头，导致这次一开录就「不断重连」。先收掉。
