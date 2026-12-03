@@ -332,6 +332,12 @@ class RoomView(QWidget):
         self.chk_room_push.toggled.connect(self._sync_room_push)
         self.lb_push = QLabel("未推流")
         self.lb_push.setObjectName("subtle")
+        self.btn_side_toggle = QPushButton("成员")
+        self.btn_side_toggle.setObjectName("compact")
+        self.btn_side_toggle.setCheckable(True)
+        self.btn_side_toggle.setChecked(True)
+        self.btn_side_toggle.setToolTip("显示 / 隐藏右侧成员列表，把空间让给画面")
+        self.btn_side_toggle.toggled.connect(self._toggle_side)
         self.lb_notice = QLabel("")
         self.lb_notice.setObjectName("subtle")
         info_row.setSpacing(4)
@@ -342,6 +348,7 @@ class RoomView(QWidget):
         info_row.addWidget(self.btn_leave)
         info_row.addWidget(self.chk_room_push)
         info_row.addWidget(self.lb_push)
+        info_row.addWidget(self.btn_side_toggle)
         info_row.addWidget(self.btn_settings)
         info_row.addWidget(self.chk_mute)
         info_row.addWidget(self.lb_notice, 1)
@@ -358,49 +365,38 @@ class RoomView(QWidget):
         grid_host.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         body.addWidget(grid_host, 1)
 
-        # 成员列表可折叠：默认展开，点标题右侧按钮收起，把宽度让给画面。
+        # 成员列表可折叠：收起时整块隐藏，把宽度全给画面。
+        # 开关按钮放在顶部工具栏（btn_side_toggle），不在卡片里留竖条。
         self.side_card = Card("成员列表")
         self.side_card.setMinimumWidth(200)
         self.side_card.setMaximumWidth(260)
         self.member_list = QListWidget()
         self.member_list.setAlternatingRowColors(True)
         self.side_card.body.addWidget(self.member_list)
-        self.btn_side_toggle = QPushButton("收起")
-        self.btn_side_toggle.setObjectName("compact")
-        self.btn_side_toggle.setToolTip("收起/展开成员列表，把空间让给画面")
-        self.btn_side_toggle.clicked.connect(self._toggle_side)
-        self.side_card.head_widget(self.btn_side_toggle)
         body.addWidget(self.side_card)
         outer.addLayout(body, 1)
 
-    def _toggle_side(self):
-        """收起/展开成员列表，把横向空间让给画面。"""
-        # 用独立状态位而不是 isVisible()：控件未 show 时 isVisible() 恒为 False，
-        # 用它判断会导致第一次点击就反向。
-        self._side_collapsed = not getattr(self, "_side_collapsed", False)
-        collapsed = self._side_collapsed
-        self.member_list.setVisible(not collapsed)
-        if collapsed:
-            # 收起时只留一条窄竖条，文字竖排，别把"成员列表"截成半截。
-            self.side_card.setMinimumWidth(34)
-            self.side_card.setMaximumWidth(34)
-            self.btn_side_toggle.setText("成\n员\n▸")
-            self.btn_side_toggle.setToolTip("展开成员列表")
-        else:
-            self.side_card.setMinimumWidth(200)
-            self.side_card.setMaximumWidth(260)
-            self.btn_side_toggle.setText("收起")
-            self.btn_side_toggle.setToolTip("收起成员列表，把空间让给画面")
+    def _toggle_side(self, visible: bool = True):
+        """显示/隐藏成员列表。收起时整块隐藏，横向空间全部让给画面。"""
+        self._side_collapsed = not visible
+        self.side_card.setVisible(visible)
+        self.btn_side_toggle.setText("成员" if visible else "成员 ▸")
+        self.btn_side_toggle.setToolTip(
+            "隐藏右侧成员列表，把空间让给画面" if visible
+            else "显示右侧成员列表")
 
     def showEvent(self, event):
         super().showEvent(event)
         self._update_stream_from_camcode()
         # 画面优先：第一次进聊天室就把成员列表和日志都收起来，
-        # 需要时各点各的「展开」。
+        # 需要时各点各的开关。
         if not getattr(self, "_initial_layout_done", False):
             self._initial_layout_done = True
             if not getattr(self, "_side_collapsed", False):
-                self._toggle_side()
+                self.btn_side_toggle.blockSignals(True)
+                self.btn_side_toggle.setChecked(False)
+                self.btn_side_toggle.blockSignals(False)
+                self._toggle_side(False)
         console = getattr(self.app, "console", None)
         if console is not None and not getattr(console, "_folded", True):
             try:
