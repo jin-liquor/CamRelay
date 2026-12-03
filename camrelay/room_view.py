@@ -133,10 +133,16 @@ class RoomTile(QWidget):
         self.status = QLabel("等待订阅")
         self.status.setObjectName("subtle")
         self.status.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
-        self.btn_mute = QPushButton("🔊")
+        # 用文字而不是 emoji：🔊 在部分 Windows 字体下会渲染成空方块，
+        # 用户会以为按钮坏了、点不了。
+        self.btn_mute = QPushButton("有声")
         self.btn_mute.setCheckable(True)
-        self.btn_mute.setFixedSize(30, 26)
-        self.btn_mute.setToolTip("静音此路")
+        self.btn_mute.setFixedSize(46, 26)
+        self.btn_mute.setCursor(Qt.PointingHandCursor)
+        self.btn_mute.setToolTip("点一下静音这一路，再点恢复")
+        self.btn_mute.setFocusPolicy(Qt.NoFocus)
+        # 关键：不让点击冒泡到 RoomTile，否则点静音会顺带切换"放大这一路"。
+        self.btn_mute.setAttribute(Qt.WA_NoMousePropagation, True)
         self.btn_mute.toggled.connect(
             lambda checked: self.mute_toggled.emit(self.member_id, checked))
         head = QHBoxLayout()
@@ -160,12 +166,10 @@ class RoomTile(QWidget):
         super().mousePressEvent(event)
 
     def set_muted(self, muted: bool):
-        # 不要 blockSignals：外层要跟着这个状态刷新音频。
-        # 用 QSignalBlocker 只挡"程序改 UI 引发的重复回调"，但仍要手动同步一次。
         self.btn_mute.blockSignals(True)
         self.btn_mute.setChecked(muted)
-        self.btn_mute.setText("🔇" if muted else "🔊")
-        self.btn_mute.setToolTip("取消此路静音" if muted else "静音此路")
+        self.btn_mute.setText("静音" if muted else "有声")
+        self.btn_mute.setToolTip("已静音，点一下恢复" if muted else "点一下静音这一路")
         self.btn_mute.blockSignals(False)
 
     def set_status(self, text: str, good: bool = False):
@@ -387,7 +391,12 @@ class RoomView(QWidget):
     def showEvent(self, event):
         super().showEvent(event)
         self._update_stream_from_camcode()
-        # 聊天室的画面优先：进来就把底部日志收起来，需要时点「展开」。
+        # 画面优先：第一次进聊天室就把成员列表和日志都收起来，
+        # 需要时各点各的「展开」。
+        if not getattr(self, "_initial_layout_done", False):
+            self._initial_layout_done = True
+            if not getattr(self, "_side_collapsed", False):
+                self._toggle_side()
         console = getattr(self.app, "console", None)
         if console is not None and not getattr(console, "_folded", True):
             try:

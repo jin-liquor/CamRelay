@@ -1825,8 +1825,13 @@ class MainWindow(QMainWindow):
         self.nav_group.buttonClicked.connect(
             lambda b: self._set_page(self.nav_group.id(b)))
         sl.addStretch(1)
-        self.chk_tray = QCheckBox("最小化到托盘")
-        self.chk_tray.setToolTip("点窗口的关闭按钮时隐藏到托盘，录制继续进行")
+        # 用词按用户约定：这个勾选框叫「最小化到系统栏」；
+        # 点右上角叉收进通知区域才是「最小化到托盘」，两者别混。
+        self.chk_tray = QCheckBox("最小化到系统栏")
+        self.chk_tray.setToolTip(
+            "勾选后点右上角关闭，窗口会收进任务栏通知区域，"
+            "录制与推流继续运行（即「最小化到托盘」）；"
+            "要真正退出程序请用托盘图标的「退出」")
         sl.addWidget(self.chk_tray)
         sl.addSpacing(6)
         self.lb_side = QLabel("")
@@ -1913,7 +1918,11 @@ class MainWindow(QMainWindow):
         self._tray_tip_shown = False
         if not QSystemTrayIcon.isSystemTrayAvailable():
             self.chk_tray.setEnabled(False)
-            self.chk_tray.setToolTip("这台机器的通知区域不可用")
+            self.chk_tray.setChecked(False)
+            self.chk_tray.setText("最小化到系统栏（本机不可用）")
+            self.chk_tray.setToolTip(
+                "这台机器的通知区域不可用（或被系统策略禁用、被任务栏设置隐藏），"
+                "所以这个选项暂时用不了。关闭窗口将直接退出程序。")
             return
         icon = QApplication.windowIcon()
         if icon.isNull():
