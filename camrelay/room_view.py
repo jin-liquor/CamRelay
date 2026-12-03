@@ -382,8 +382,9 @@ class RoomView(QWidget):
         self.member_list.setVisible(not collapsed)
         self.btn_side_toggle.setText("展开" if collapsed else "收起")
         if collapsed:
-            self.side_card.setMinimumWidth(90)
-            self.side_card.setMaximumWidth(120)
+            # 收起时只留一个窄竖条，别在画面右侧留一大块空白。
+            self.side_card.setMinimumWidth(96)
+            self.side_card.setMaximumWidth(96)
         else:
             self.side_card.setMinimumWidth(200)
             self.side_card.setMaximumWidth(260)
