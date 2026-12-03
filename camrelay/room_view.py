@@ -603,8 +603,7 @@ class RoomView(QWidget):
 
     def _sync_players(self):
         streams = {m.get("member_id", ""): m for m in self._members
-                   if m.get("member_id") and m.get("read_url")
-                   and m.get("member_id") != self._self_member_id}
+                   if m.get("member_id") and m.get("read_url")}
         wanted = []
         if self._selected in streams:
             wanted.append(self._selected)
@@ -633,9 +632,10 @@ class RoomView(QWidget):
             if tile is None:
                 continue
             if mid == self._self_member_id:
-                tile.clear("本机流不回放")
-                continue
-            if mid not in streams:
+                if mid not in streams:
+                    tile.clear("本机流未推送")
+                    continue
+            elif mid not in streams:
                 tile.clear("未推流")
                 continue
             if mid not in wanted:
@@ -643,7 +643,8 @@ class RoomView(QWidget):
                 continue
             if mid in self._players:
                 self._players[mid].set_audio_enabled(
-                    not self.chk_mute.isChecked() and mid not in self._muted_members)
+                    mid != self._self_member_id
+                    and not self.chk_mute.isChecked() and mid not in self._muted_members)
                 continue
             url, width, height = specs[mid]
             tile.set_status("连接中…")
@@ -657,7 +658,8 @@ class RoomView(QWidget):
                 max_width=width, max_height=height, audio=True, jitter=True,
             )
             player.set_audio_enabled(
-                not self.chk_mute.isChecked() and mid not in self._muted_members)
+                mid != self._self_member_id
+                and not self.chk_mute.isChecked() and mid not in self._muted_members)
             self._players[mid] = player
             self._player_specs[mid] = (url, width, height)
             threading.Thread(target=self._replace_player,
