@@ -230,6 +230,7 @@ class Player:
                  max_height: int = PREVIEW_MAX_H,
                  audio: bool = True, latency_ms: int = 150,
                  hwdecode: bool = False,
+                 decode_threads: int = 0,
                  auto_reconnect: bool = True,
                  jitter: bool = True,
                  jitter_target: int = JITTER_TARGET):
@@ -244,6 +245,7 @@ class Player:
         self.audio = audio
         self.latency_ms = latency_ms
         self.hwdecode = hwdecode
+        self.decode_threads = int(decode_threads or 0)
         self.auto_reconnect = auto_reconnect
         self.jitter = jitter
         self.jitter_target = jitter_target
@@ -301,10 +303,18 @@ class Player:
     def _video_in_args(self) -> list[str]:
         """输入侧 + 解码器参数（不含 -i 的输出选项）。"""
         args = self._input_args()
-        if self.hwdecode:
-            # 只有显式开启才用硬件解码（实测反而更费 CPU，默认关闭）
+        # 软解线程数：默认交给 ffmpeg 自己按核数决定，但宫格多路并发时
+        # 会把所有核吃满、互相抢，反而更卡。这里给每路限一个上限，
+        # 让 4 路能均匀分摊（具体值由调用方按路数传入）。
+        if self.decode_threads and self.decode_threads > 0:
             idx = args.index("-i")
-            args = args[:idx] + ["-c:v", "h264_cuvid"] + args[idx:]
+            args = args[:idx] + ["-threads", str(self.decode_threads)] + args[idx:]
+        if self.hwdecode:
+            # 只有显式开启才用硬件解码。优先让 ffmpeg 自己挑可用解码器，
+            # 硬编码 cuvid 会让没有 N 卡的机器直接起不来 —— 换机器就废。
+            idx = args.index("-i")
+            args = (args[:idx] + ["-hwaccel", "auto"]
+                    + args[idx:])
         return args
 
     def start(self, url: str) -> None:
@@ -478,6 +488,10 @@ class Player:
             dt = now - self._t_last
             if dt >= 1.0:
                 self._stats.fps = (self._stats.frames - self._frames_last) / dt
+                # 把抖动缓冲真正丢掉的帧数带出来，界面才知道"看着卡"
+                # 到底是网络抖还是解码跟不上。
+                if self._paced is not None:
+                    self._stats.dropped = self._paced.dropped
                 self._t_last = now
                 self._frames_last = self._stats.frames
                 self.on_stats(self._stats)

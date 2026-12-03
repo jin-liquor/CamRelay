@@ -187,6 +187,7 @@ class RoomView(QWidget):
     result = pyqtSignal(int, str, object)
     frame = pyqtSignal(int, str, object, int, int)
     player_state = pyqtSignal(int, str, str, str)
+    player_stats = pyqtSignal(int, str, object)
     player_log = pyqtSignal(str)
 
     def __init__(self, app):
@@ -243,6 +244,7 @@ class RoomView(QWidget):
         self.result.connect(self._on_result)
         self.frame.connect(self._on_frame)
         self.player_state.connect(self._on_player_state)
+        self.player_stats.connect(self._on_player_stats)
         self.player_log.connect(self._on_player_log)
 
     def _build(self):
@@ -676,6 +678,12 @@ class RoomView(QWidget):
             if mid in streams and mid not in wanted and len(wanted) < MAX_DECODE_PLAYERS:
                 wanted.append(mid)
 
+        # 按并发路数分配解码线程：宫格里同时解 N 路软解时，如果每路都让
+        # ffmpeg 开满全部核，会互相抢导致整体掉帧（换到核数少的机器上尤其明显）。
+        # 这里按"每路分到总核数的 1/N，最少 1 个"来限流。
+        import os as _os
+        cpu_total = _os.cpu_count() or 4
+        per_player_threads = max(1, min(4, cpu_total // max(1, len(wanted))))
         specs = {}
         for mid in wanted:
             width, height = (1280, 720) if mid == self._selected else (640, 360)
@@ -717,8 +725,10 @@ class RoomView(QWidget):
             player = Player(
                 on_frame=lambda arr, w, h, t=token, m=mid: self.frame.emit(t, m, arr, w, h),
                 on_state=lambda st, msg, t=token, m=mid: self.player_state.emit(t, m, st, msg),
+                on_stats=lambda s, t=token, m=mid: self.player_stats.emit(t, m, s),
                 on_log=lambda text, m=mid: self.player_log.emit(f"{m}: {text}"),
                 max_width=width, max_height=height, audio=True, jitter=True,
+                decode_threads=per_player_threads,
             )
             player.set_audio_enabled(
                 not self.chk_mute.isChecked() and mid not in self._muted_members)
@@ -846,6 +856,20 @@ class RoomView(QWidget):
             # 等成员列表里 read_url 变了（对方真的开始推流）再重启。
             self._player_failed[member_id] = self._player_specs.get(member_id)
             self._notice(f"成员 {tile.name} 的视频连接失败（对方可能没在推流）")
+
+    def _on_player_stats(self, token: int, member_id: str, stats):
+        """把实时帧率和丢帧显示在格子上，用户一眼看出是哪一路在卡。"""
+        if token != self._player_tokens.get(member_id):
+            return
+        tile = self._tiles.get(member_id)
+        if not tile:
+            return
+        fps = getattr(stats, "fps", 0.0)
+        dropped = getattr(stats, "dropped", 0)
+        if dropped > 0:
+            tile.set_status(f"{fps:.0f} fps · 丢 {dropped} 帧", fps >= 20)
+        else:
+            tile.set_status(f"{fps:.0f} fps", fps >= 20)
 
     def _on_player_log(self, text: str):
         try:
