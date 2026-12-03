@@ -195,15 +195,14 @@ class SendPage(QWidget):
         bar.body.addLayout(bl)
         outer.addWidget(bar)
 
-        cols = QHBoxLayout()
-        cols.setSpacing(12)
-        left = QVBoxLayout()
-        left.setSpacing(12)
-        right = QVBoxLayout()
-        right.setSpacing(12)
-        cols.addLayout(left, 1)
-        cols.addLayout(right, 1)
-        outer.addLayout(cols, 1)
+        # 用网格而不是两列 VBox：同一行的两张卡片会被拉到同高，
+        # 不会出现左边比右边高半行、卡片下缘参差不齐的情况。
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(12)
+        grid.setVerticalSpacing(12)
+        grid.setColumnStretch(0, 1)
+        grid.setColumnStretch(1, 1)
+        outer.addLayout(grid, 1)
 
         # --- 左 1：视频源 ---
         g_cam = Card("视频源")
@@ -216,10 +215,11 @@ class SendPage(QWidget):
         self.cb_audio.setEditable(True)
         self.chk_audio = QCheckBox("录制声音")
         self.chk_audio.setChecked(True)
-        g_cam.add(self.cb_video)
-        row_a = g_cam.row(self.cb_audio, self.chk_audio)
-        row_a.setStretch(0, 1)
-        left.addWidget(g_cam)
+        rv = g_cam.row(QLabel("摄像头"), self.cb_video)
+        rv.setStretch(1, 1)
+        row_a = g_cam.row(QLabel("麦克风"), self.cb_audio, self.chk_audio)
+        row_a.setStretch(1, 1)
+        grid.addWidget(g_cam, 0, 0)
 
         # --- 左 2：远程唤醒 ---
         g_remote = Card("远程唤醒", "观看端可叫起这台机器")
@@ -240,15 +240,14 @@ class SendPage(QWidget):
             "本地手动开始不受此限制。")
         self.chk_live_limit = QCheckBox("到时自动停止")
         self.chk_live_limit.setChecked(True)
-        r1 = g_remote.row(QLabel("单场上限"), self.sp_live_limit, 1,
-                          self.chk_live_limit)
+        r1 = g_remote.row(QLabel("单场上限"), self.sp_live_limit,
+                          self.chk_live_limit, 1)
         r1.setStretch(1, 0)
         self.lb_remote = QLabel("未启动")
         self.lb_remote.setObjectName("subtle")
         self.lb_remote.setWordWrap(True)
         g_remote.add(self.lb_remote)
-        left.addWidget(g_remote)
-        left.addStretch(1)
+        grid.addWidget(g_remote, 1, 0)
 
         # --- 右 1：直播到云端 ---
         g_push = Card("直播到云端")
@@ -270,13 +269,13 @@ class SendPage(QWidget):
             "这就是云端给观看端下发的码率（MediaMTX 只转发不转码）。\n"
             "按 1 人观看估算：900k ≈ 420 MB/时，一天连续 8 小时 ≈ 3.3 GB，\n"
             "30 天 ≈ 98 GB。两个人同时看就是两倍。")
-        g_push.add(QLabel("上传码率"))
-        g_push.add(self.cb_bitrate)
+        rb = g_push.row(QLabel("上传码率"), self.cb_bitrate)
+        rb.setStretch(1, 1)
         self.lb_traffic = QLabel("")
         self.lb_traffic.setStyleSheet(f"color:{theme.color('accent.fg')}")
         self.lb_traffic.setWordWrap(True)
         g_push.add(self.lb_traffic)
-        right.addWidget(g_push)
+        grid.addWidget(g_push, 0, 1)
 
         # --- 右 2：本机 CamCode ---
         g_code = Card("本机 CamCode", "接收端靠它找到你")
@@ -291,7 +290,11 @@ class SendPage(QWidget):
         g_code.head_widget(btn_copy)
         g_code.head_widget(btn_gen)
         g_code.add(self.ed_cam)
-        right.addWidget(g_code)
+        lb_code_hint = QLabel("把这串告诉对方，对方在「观看 · 回放」页填进去就能看到你")
+        lb_code_hint.setObjectName("subtle")
+        lb_code_hint.setWordWrap(True)
+        g_code.add(lb_code_hint)
+        grid.addWidget(g_code, 1, 1)
         self.ed_cam.editingFinished.connect(self._on_cam_edited)
         self.cb_bitrate.currentIndexChanged.connect(self._update_traffic_label)
 
@@ -303,9 +306,11 @@ class SendPage(QWidget):
         self.cb_fps = QComboBox()
         self.cb_fps.addItems(["15", "25", "30"])
         self.cb_fps.setCurrentText("30")
-        rr = g_rec.row(QLabel("分辨率"), self.cb_res, QLabel("帧率"), self.cb_fps)
+        rr = g_rec.row(QLabel("分辨率"), self.cb_res, QLabel("帧率"),
+                       self.cb_fps)
         rr.setStretch(1, 1)
         rr.setStretch(3, 1)
+        rr.setSpacing(8)
         self.sp_crf = QSpinBox()
         self.sp_crf.setRange(18, 34)
         self.sp_crf.setValue(23)
@@ -327,8 +332,8 @@ class SendPage(QWidget):
         g_rec.add(QLabel("保存目录"))
         rd = g_rec.row(self.ed_dir, btn_dir)
         rd.setStretch(0, 1)
-        right.addWidget(g_rec)
-        right.addStretch(1)
+        rd.setSpacing(8)
+        grid.addWidget(g_rec, 2, 1)
 
         # ---------------- 左 3：定时跟随 + 磁盘 ----------------
         foot = Card("存储与清理", "定时跟随 · 磁盘水位")
@@ -349,7 +354,10 @@ class SendPage(QWidget):
         self.lb_usage.setObjectName("subtle")
         self.lb_usage.setWordWrap(True)
         foot.add(self.lb_usage)
-        left.addWidget(foot)
+        grid.addWidget(foot, 2, 0)
+        # 卡片被拉高时内容贴顶，不要在卡片里居中留白
+        for _c in (g_cam, g_push, g_remote, g_code, foot, g_rec):
+            _c.body.addStretch(1)
 
         self.chk_remote.toggled.connect(self._on_remote_toggled)
 
@@ -513,6 +521,20 @@ class SendPage(QWidget):
         self._append_log(f"[scan] 摄像头 {self.cb_video.count()} 个，麦克风 {self.cb_audio.count()} 个")
         self._pick_preferred_devices()
 
+    @staticmethod
+    def _set_combo_text(cb: QComboBox, text: str) -> None:
+        """给可编辑下拉设值，并把光标挪到开头。
+
+        QComboBox 可编辑时内部是个 QLineEdit，setCurrentText 之后
+        光标停在末尾，宽不够时视图会滚到右边，看起来像「克风 (1080P…」
+        这种左边被吃掉的样子。把光标复位就能从头显示。
+        """
+        cb.setCurrentText(text)
+        le = cb.lineEdit()
+        if le is not None:
+            le.setCursorPosition(0)
+        cb.setToolTip(text)
+
     def _pick_preferred_devices(self) -> None:
         """自动挑对默认设备。
 
@@ -525,7 +547,7 @@ class SendPage(QWidget):
         for name in vid_names:
             low = name.lower()
             if "camera" in low and "virtual" not in low and "uu" not in low:
-                self.cb_video.setCurrentText(name)
+                self._set_combo_text(self.cb_video, name)
                 break
 
         # 音频：优先与摄像头同名的（同一 USB 复合设备的麦克风）
@@ -554,7 +576,7 @@ class SendPage(QWidget):
                     best = name
                     break
         if best:
-            self.cb_audio.setCurrentText(best)
+            self._set_combo_text(self.cb_audio, best)
 
     # ------------------------------------------------------------------ #
     def set_busy(self, busy: bool) -> None:

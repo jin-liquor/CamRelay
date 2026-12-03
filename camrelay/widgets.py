@@ -55,6 +55,10 @@ class Card(QFrame):
 
     def head_widget(self, w):
         if self.head is not None:
+            # 头里的按钮统一高度，否则有按钮的卡片标题行会比别的高，
+            # 并排时看起来参差不齐。
+            if isinstance(w, QPushButton):
+                w.setFixedHeight(24)
             self.head.insertWidget(self.head.count() - 1, w)
         return w
 
@@ -101,8 +105,8 @@ class Console(QFrame):
         self.edit.document().setMaximumBlockCount(1500)
         lay.addWidget(self.edit, 1)
 
-        self.setMinimumHeight(92)
-        self.setMaximumHeight(200)
+        self.setMinimumHeight(150)
+        self.setMaximumHeight(240)
         self.btn_clear.clicked.connect(self.edit.clear)
         self.btn_fold.clicked.connect(self.toggle_fold)
         self.btn_copy.clicked.connect(self._copy_all)
@@ -131,5 +135,5 @@ class Console(QFrame):
         self._folded = not self._folded
         self.edit.setVisible(not self._folded)
         self.btn_fold.setText("展开" if self._folded else "收起")
-        self.setMaximumHeight(34 if self._folded else 200)
-        self.setMinimumHeight(34 if self._folded else 92)
+        self.setMaximumHeight(34 if self._folded else 240)
+        self.setMinimumHeight(34 if self._folded else 150)
