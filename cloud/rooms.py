@@ -282,12 +282,17 @@ class RoomStore:
             return self._transaction_locked(operation)
 
     def _join_response(self, room_id: str, room: dict, member: dict) -> dict:
+        # 直接带上成员列表，客户端拿到响应就能渲染，不用再补一次 /state
+        # （那是"加入房间很久才连上"的一半原因）。
         return {
             "ok": True,
             "room_id": room_id,
+            "room_code": room["room_code"],
             "member_id": member["member_id"],
+            "self_member_id": member["member_id"],
             "member_token": member["member_token"],
             "room": {"name": room["name"], "max_members": room["max_members"]},
+            "members": self._members_view(room, self._now()),
             "expires_at": room["expires_at"],
         }
 

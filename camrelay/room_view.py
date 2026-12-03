@@ -203,6 +203,8 @@ class RoomView(QWidget):
         self._self_member_id = ""
         self._default_room = False
         self._stream_touched = False
+        # 推流由用户在聊天室里主动开启；进入页面默认不推。
+        self._pushing = False
         extra = self.app.cfg.extra
         self._device_id = extra.get("room_device_id", "")
         if not self._device_id:
@@ -284,6 +286,18 @@ class RoomView(QWidget):
         record_row.addWidget(self.chk_room_record)
         record_row.addWidget(self.lb_record, 1)
         form.body.addLayout(record_row)
+        push_row = QHBoxLayout()
+        self.chk_room_push = QCheckBox("开启推流（让房间其他人看到我）")
+        self.chk_room_push.setToolTip(
+            "进入聊天室默认不推流。勾选后开始把摄像头推到云端，"
+            "房间里的其他成员才能看到你。切走页面会自动停止推流。")
+        self.chk_room_push.toggled.connect(self._sync_room_push)
+        self.lb_push = QLabel("未推流")
+        self.lb_push.setObjectName("subtle")
+        self.lb_push.setWordWrap(True)
+        push_row.addWidget(self.chk_room_push)
+        push_row.addWidget(self.lb_push, 1)
+        form.body.addLayout(push_row)
         form.setVisible(False)
         self.btn_settings = QPushButton("设置")
         self.btn_settings.setCheckable(True)
@@ -646,8 +660,7 @@ class RoomView(QWidget):
                 continue
             if mid in self._players:
                 self._players[mid].set_audio_enabled(
-                    mid != self._self_member_id
-                    and not self.chk_mute.isChecked() and mid not in self._muted_members)
+                    not self.chk_mute.isChecked() and mid not in self._muted_members)
                 continue
             url, width, height = specs[mid]
             tile.set_status("连接中…")
@@ -661,8 +674,7 @@ class RoomView(QWidget):
                 max_width=width, max_height=height, audio=True, jitter=True,
             )
             player.set_audio_enabled(
-                mid != self._self_member_id
-                and not self.chk_mute.isChecked() and mid not in self._muted_members)
+                not self.chk_mute.isChecked() and mid not in self._muted_members)
             self._players[mid] = player
             self._player_specs[mid] = (url, width, height)
             threading.Thread(target=self._replace_player,
@@ -847,22 +859,82 @@ class RoomView(QWidget):
         self._notice(notice)
 
     def suspend(self):
-        """切到别的页面时调用：只停播放器，保留房间身份和心跳。
+        """切到别的页面时调用：停播放器 + 停推流，保留房间身份和心跳。
 
-        切页不是退房。这里停掉全部 ffmpeg 播放进程省资源，但
+        切页不是退房。这里停掉全部 ffmpeg 播放进程和本机推流省资源，但
         member_token、房间码、心跳都留着，切回来直接重新订阅，
         不用重新 join 一次（那才是切页卡顿的原因）。
         """
         self._stop_players()
+        if self._pushing:
+            self._stop_push("切走页面，已自动停止推流")
 
     def resume(self):
-        """切回聊天室页时调用：把播放器重新拉起来。"""
+        """切回聊天室页时调用：把播放器重新拉起来。
+
+        推流不自动恢复 —— 用户进来时没主动开，切回来也不该替他开。
+        """
         self._sync_players()
+
+    def _sync_room_push(self, checked: bool):
+        """用户勾选/取消「开启推流」。"""
+        if checked:
+            self._start_push()
+        else:
+            self._stop_push("已停止推流")
+
+    def _start_push(self):
+        send_page = getattr(self.app, "send_page", None)
+        if send_page is None:
+            self._push_failed("找不到录制页，无法推流")
+            return
+        if send_page.recorder is not None:
+            # 已经在推了（比如用户在录制页手动开的），直接认这个状态
+            self._pushing = True
+            self.lb_push.setText("推流中")
+            self._notice("检测到已在推流，沿用当前推流")
+            return
+        self._notice("正在启动推流…")
+        try:
+            send_page.start(auto=True, force_push=True)
+        except Exception as exc:  # noqa: BLE001
+            self._push_failed(f"启动推流失败：{exc}")
+            return
+        if send_page.recorder is None:
+            # start() 里因为 CamCode/ServerKey 之类被挡下了
+            self._push_failed("推流未启动，请检查录制页的摄像头和服务器密钥")
+            return
+        self._pushing = True
+        self.lb_push.setText("推流中")
+        self._notice("推流已启动，房间里的成员可以看到你")
+
+    def _stop_push(self, notice: str):
+        self._pushing = False
+        self.lb_push.setText("未推流")
+        send_page = getattr(self.app, "send_page", None)
+        if send_page is not None and send_page.recorder is not None:
+            try:
+                send_page.stop()
+            except Exception as exc:  # noqa: BLE001
+                self._notice(f"停止推流出错：{exc}")
+                return
+        if notice:
+            self._notice(notice)
+
+    def _push_failed(self, message: str):
+        self._pushing = False
+        self.lb_push.setText("未推流")
+        self.chk_room_push.blockSignals(True)
+        self.chk_room_push.setChecked(False)
+        self.chk_room_push.blockSignals(False)
+        self._notice(message)
 
     def stop(self):
         """主窗口关闭时调用；不等待网络和 ffmpeg 回收。"""
         self._generation += 1
         self._heartbeat_timer.stop()
+        if self._pushing:
+            self._stop_push("")
         self._stop_room_recorders()
         self._stop_players()
         client = self._client

@@ -320,7 +320,12 @@ class Player:
 
         # ---------- 1) 探测源尺寸，决定预览尺寸（避免帧边界错位） ---------- #
         self._set_state("connecting", "探测流信息…")
-        size = probe_video_size(url, input_args=self._input_args()[:-1])
+        # 这里原本写的是 [:-1]，但 _input_args() 末尾是 "-i", url 两个元素，
+        # 只切掉最后一个等于把 url 切掉了、留下悬空的 "-i"，ffprobe 会报
+        # "Argument 'v:0' provided as input filename" 并必然失败 —— 于是每次
+        # 起播都要白等满 8 秒探测超时，这就是"加入房间很久才连上"的主因。
+        # probe_video_size 内部会自己拼 "-i url"，所以这里只给选项部分。
+        size = probe_video_size(url, input_args=self._input_args()[:-2])
         if size:
             self.width, self.height = fit_size(size[0], size[1],
                                                self.max_width, self.max_height)
@@ -579,6 +584,8 @@ class Player:
             self.on_log(f"[player] 打开音频输出失败：{exc}")
             return
         chunk = 4096 * 2 * 2  # frames * ch * bytes
+        wrote = 0
+        self.on_log("[player] 音频输出已就绪（44100Hz 立体声）")
         while not self._stop.is_set():
             data = _read_exact(proc.stdout, chunk)
             if data is None:
@@ -586,8 +593,12 @@ class Player:
             try:
                 stream.write(data if self._audio_enabled.is_set()
                              else bytes(len(data)))
-            except Exception:
+                wrote += 1
+            except Exception as exc:  # noqa: BLE001
+                self.on_log(f"[player] 音频写入失败：{exc}")
                 break
+        if wrote == 0 and not self._stop.is_set():
+            self.on_log("[player] 音频管道没有产出任何数据（流里可能没有音轨）")
         self._close_audio()
 
     def _close_audio(self) -> None:
