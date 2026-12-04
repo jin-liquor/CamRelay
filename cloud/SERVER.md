@@ -124,7 +124,49 @@ sudo ufw allow 8443/tcp comment 'camrelay control api'
 
 ---
 
-## 5. 密钥体系（最重要的一节）
+## 5. 聊天室（房间服务）
+
+聊天室复用 MediaMTX 做媒体面，`rooms.py` 只维护"谁在哪个房间、各自订阅哪条流"。
+**一设备一路**：每个成员的推流路径就是 `live/<stream_path>`，房间不合并流。
+
+### 5.1 拉流协议用 RTSP/TCP，不要用 SRT
+
+`CR_READ_PROTOCOL=rtsp+tcp` 是聊天室的默认拉流协议，**别改回 srt**：
+
+| 协议 | 实测表现 |
+|---|---|
+| SRT（UDP） | 720p30 只能拉到 16fps；丢包直接表现为花屏 |
+| RTSP/TCP | 同一条流 25-28fps；TCP 有反压，不丢包不花屏 |
+
+SRT 在上行推流侧是好的（抗丢包、带加密），但作为**下行拉流**吞吐不够，
+缓冲区一溢出就丢包花屏。这是客户端"花屏"最常见的原因。
+
+### 5.2 "在线 / 未推流"是怎么判的
+
+`rooms.py` 的 `_members_view()` 每次都会问一次 MediaMTX 管理 API：
+
+```bash
+curl -s -u 'any:' 'http://127.0.0.1:9997/v3/paths/get/live/<path>'
+```
+
+- `online: true` → 成员标记为 `streaming: true`，**这时才下发 `read_url`**
+- 查不到（404 `path not found`）→ `streaming: false`，`read_url` 给空串
+
+**为什么必须这样判**：只看成员填了 `stream_path` 是不够的 —— 人不在推流时
+地址依然拼得出来，客户端拿到就会拿着一个必然失败的地址反复重连、把日志刷满。
+现在没推流就不给地址，客户端根本没有可连的东西。
+
+> API 查不到时函数返回 `False`（异常/超时都算），所以 MediaMTX 挂了也不会
+> 让房间接口报错，只是所有人都显示"未推流"。
+
+### 5.3 房间状态文件
+
+`rooms.json` 存房间、成员、token 和过期时间。**删掉等于清空所有房间**，
+每个人下次进聊天室会重新建自己的默认房间。
+
+---
+
+## 6. 密钥体系（最重要的一节）
 
 ### 5.1 一共有 5 处凭证，必须同步
 
@@ -182,7 +224,7 @@ sudo cat /opt/camrelay-control/credentials.json
 > 明文账号密码（systemd 的 Environment= 不是秘密存储）。要更严格就用
 > `EnvironmentFile=` 指向一个 600 的文件，或者只依赖 `credentials.json`。
 
-## 6. 密钥轮换后的验证（别只信自检）
+## 7. 密钥轮换后的验证（别只信自检）
 
 ```bash
 # 1) 服务在跑
@@ -217,11 +259,16 @@ ffmpeg -rtsp_transport tcp -i 'rtsp://view:<观看密码>@SERVER_IP:8554/live/TE
 
 ---
 
-## 7. 日常运维
+## 8. 日常运维
 
 ```bash
 # 谁在推流 / 那条流在线
 curl -s http://127.0.0.1:9997/v3/paths/list | python3 -m json.tool | head -40
+
+# 某一路到底有没有人在推（聊天室的"在线/未推流"就是靠这个判的）
+curl -s -u 'any:' 'http://127.0.0.1:9997/v3/paths/get/live/<path>'
+# 在推 -> {"name":"live/xxx","online":true,...}
+# 没推 -> {"status":"error","error":"path not found"}   ← 404 是正常的
 
 # 某个 CamCode 的远程唤醒状态
 curl -s -u 'view:<观看密码>' 'http://127.0.0.1:8443/api/v1/state?camcode=A2B3C4D5'
@@ -236,6 +283,19 @@ ss -ulnp | grep -E '8890|8189'
 # 磁盘（录制不落这里，正常不该涨）
 df -h /
 ```
+
+### 改了 cloud/*.py 之后怎么重启（**必须清 pycache**）
+
+```bash
+sudo rm -rf /opt/camrelay-control/__pycache__
+sudo systemctl restart camrelay-control
+systemctl is-active camrelay-control
+```
+
+> **踩过的坑**：只 `restart` 不清 `__pycache__`，Python 可能继续加载旧字节码，
+> 表现是「代码明明改了、行为完全没变」。排查聊天室推流检测时在这上面浪费过一轮，
+> 一度误判成逻辑错误。**凡是改了 `cloud/` 下的 .py，一律先清缓存再重启。**
+
 
 ### 升级 MediaMTX
 
@@ -263,7 +323,7 @@ sudo systemctl start mediamtx && journalctl -u mediamtx -n 30 --no-pager
 
 ---
 
-## 8. 故障排查
+## 9. 故障排查
 
 | 现象 | 原因 / 处理 |
 |---|---|
@@ -279,7 +339,7 @@ sudo systemctl start mediamtx && journalctl -u mediamtx -n 30 --no-pager
 
 ---
 
-## 9. 安全现状与建议
+## 10. 安全现状与建议
 
 已经做到的：
 - 推流/拉流两套账号，权限分离（`pub` 只能 publish，`view` 只能 read+playback）
@@ -298,7 +358,7 @@ sudo systemctl start mediamtx && journalctl -u mediamtx -n 30 --no-pager
 
 ---
 
-## 10. 快速重建清单（应急）
+## 11. 快速重建清单（应急）
 
 ```bash
 # 1. 二进制
@@ -340,6 +400,7 @@ WorkingDirectory=/opt/camrelay-control
 Environment=CR_LISTEN=0.0.0.0:8443
 Environment=CR_STATE=/opt/camrelay-control/state.json
 Environment=CR_ROOM_STATE=/opt/camrelay-control/rooms.json
+Environment=CR_READ_PROTOCOL=rtsp+tcp
 Environment=CR_VIEW_AUTH=view:<观看密码>
 Environment=CR_PUB_AUTH=pub:<推流密码>
 Environment=CR_DEFAULT_MIN=30
