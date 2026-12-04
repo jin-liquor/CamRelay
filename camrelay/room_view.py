@@ -686,8 +686,24 @@ class RoomView(QWidget):
         per_player_threads = max(1, min(4, cpu_total // max(1, len(wanted))))
         specs = {}
         for mid in wanted:
-            width, height = (1280, 720) if mid == self._selected else (640, 360)
-            specs[mid] = (streams[mid].get("read_url", ""), width, height)
+            if mid == self._selected:
+                # 放大的那一路给高分辨率和原生帧率
+                width, height, fps = 1280, 720, 0
+            else:
+                # 宫格里的次要画面：低分辨率 + 降帧。
+                # 缩略图本来就看不清细节，480x270/15fps 已经够，
+                # 而这两项能把缩放和色彩转换的开销砍掉一大半 ——
+                # 那才是真正吃 CPU 的地方（解码本身只占小头）。
+                width, height, fps = 480, 270, 15
+            url = streams[mid].get("read_url", "")
+            # 把"当前可用的硬解后端"也纳入 spec：后台探测完成后它会变化，
+            # 下一轮同步就会自动用新参数重建这一路，用户不用手动重连。
+            try:
+                from .ffmpeg_util import cached_hwaccel
+                hw = cached_hwaccel(url)
+            except Exception:
+                hw = ""
+            specs[mid] = (url, width, height, fps, hw)
         replaced = {}
         for mid, player in list(self._players.items()):
             if mid not in specs or self._player_specs.get(mid) != specs[mid]:
@@ -717,7 +733,7 @@ class RoomView(QWidget):
                 self._players[mid].set_audio_enabled(
                     not self.chk_mute.isChecked() and mid not in self._muted_members)
                 continue
-            url, width, height = specs[mid]
+            url, width, height, fps, _hw = specs[mid]
             tile.set_status("连接中…")
             self._player_token_seq += 1
             token = self._player_token_seq
@@ -728,12 +744,12 @@ class RoomView(QWidget):
                 on_stats=lambda s, t=token, m=mid: self.player_stats.emit(t, m, s),
                 on_log=lambda text, m=mid: self.player_log.emit(f"{m}: {text}"),
                 max_width=width, max_height=height, audio=True, jitter=True,
-                decode_threads=per_player_threads,
+                decode_threads=per_player_threads, hwdecode=True, max_fps=fps,
             )
             player.set_audio_enabled(
                 not self.chk_mute.isChecked() and mid not in self._muted_members)
             self._players[mid] = player
-            self._player_specs[mid] = (url, width, height)
+            self._player_specs[mid] = specs[mid]
             threading.Thread(target=self._replace_player,
                              args=(mid, replaced.get(mid), player, url, token),
                              daemon=True, name=f"RoomPlayer-{mid}").start()

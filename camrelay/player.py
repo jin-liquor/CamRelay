@@ -231,6 +231,7 @@ class Player:
                  audio: bool = True, latency_ms: int = 150,
                  hwdecode: bool = False,
                  decode_threads: int = 0,
+                 max_fps: int = 0,
                  auto_reconnect: bool = True,
                  jitter: bool = True,
                  jitter_target: int = JITTER_TARGET):
@@ -246,6 +247,11 @@ class Player:
         self.latency_ms = latency_ms
         self.hwdecode = hwdecode
         self.decode_threads = int(decode_threads or 0)
+        # 限制输出帧率（0 = 不限制）。宫格缩略图不需要 30fps，
+        # 降到 15fps 能把缩放和色彩转换的负担减半。
+        self.max_fps = int(max_fps or 0)
+        # 实际使用的硬件解码后端（探测结果），空串表示走软解
+        self._hw_backend = ""
         self.auto_reconnect = auto_reconnect
         self.jitter = jitter
         self.jitter_target = jitter_target
@@ -303,18 +309,30 @@ class Player:
     def _video_in_args(self) -> list[str]:
         """输入侧 + 解码器参数（不含 -i 的输出选项）。"""
         args = self._input_args()
-        # 软解线程数：默认交给 ffmpeg 自己按核数决定，但宫格多路并发时
-        # 会把所有核吃满、互相抢，反而更卡。这里给每路限一个上限，
-        # 让 4 路能均匀分摊（具体值由调用方按路数传入）。
-        if self.decode_threads and self.decode_threads > 0:
+        # 硬件解码：只读"已经探测好的结论"，绝不在起播路径上同步探测。
+        # 首次探测要做软解/硬解 A/B 实测，要十几秒；放这里会让用户点了干等。
+        # 所以这次先用软解把画面出来，同时后台预热，下次起播/重连自动加速。
+        backend = ""
+        if self.hwdecode:
+            try:
+                from .ffmpeg_util import cached_hwaccel, detect_hwaccel_async
+                backend = cached_hwaccel(self._url)
+                if not backend:
+                    detect_hwaccel_async(self._url)
+            except Exception:
+                backend = ""
+        if backend:
+            idx = args.index("-i")
+            extra = ["-hwaccel", backend]
+            if backend in ("d3d11va", "dxva2"):
+                # 让解码结果留在显存里做缩放，不来回拷内存
+                extra += ["-hwaccel_output_format", "nv12"]
+            args = args[:idx] + extra + args[idx:]
+        elif self.decode_threads and self.decode_threads > 0:
+            # 软解时按并发路数限制线程，免得几路互抢 CPU
             idx = args.index("-i")
             args = args[:idx] + ["-threads", str(self.decode_threads)] + args[idx:]
-        if self.hwdecode:
-            # 只有显式开启才用硬件解码。优先让 ffmpeg 自己挑可用解码器，
-            # 硬编码 cuvid 会让没有 N 卡的机器直接起不来 —— 换机器就废。
-            idx = args.index("-i")
-            args = (args[:idx] + ["-hwaccel", "auto"]
-                    + args[idx:])
+        self._hw_backend = backend
         return args
 
     def start(self, url: str) -> None:
@@ -349,10 +367,24 @@ class Player:
             self.on_log(f"[player] 源尺寸探测失败，按 {self.width}x{self.height} 试读")
 
         # ---------------- 视频管道 ---------------- #
+        # 硬件解码出来的帧在显存里，普通 -vf 滤镜链碰不到它，必须先
+        # hwdownload 拉回内存，再缩放、转 rgb。否则会直接报
+        # "Impossible to convert between the formats"。
+        hw_prefix = ""
+        if getattr(self, "_hw_backend", ""):
+            hw_prefix = "hwdownload,format=nv12,"
+        # 滤镜链顺序很关键：先 fps 降帧、再缩放、最后转色彩。
+        # 降帧放在最前面，后面两步的工作量直接按帧数减少，省的是
+        # 缩放和 yuv->rgb 转换的开销 —— 实测这两步占了大头，解码只占小头。
+        chain = []
+        if self.max_fps and self.max_fps > 0:
+            chain.append(f"fps={self.max_fps}")
+        chain.append(f"scale={self.width}:{self.height}:flags=fast_bilinear")
+        vf = f"{hw_prefix}" + ",".join(chain)
         vcmd = [ffmpeg(), "-hide_banner", "-loglevel", "error",
                 "-nostdin"] + self._video_in_args() + [
             "-an", "-sn", "-dn",
-            "-vf", f"scale={self.width}:{self.height}:flags=fast_bilinear",
+            "-vf", vf,
             "-f", "rawvideo", "-pix_fmt", "rgb24",
             "-s", f"{self.width}x{self.height}",
             "-"]
