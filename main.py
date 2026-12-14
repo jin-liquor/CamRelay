@@ -73,6 +73,11 @@ def main() -> int:
     # 高 DPI
     QApplication.setAttribute(Qt.AA_EnableHighDpiScaling, True)
     QApplication.setAttribute(Qt.AA_UseHighDpiPixmaps, True)
+    try:
+        QApplication.setHighDpiScaleFactorRoundingPolicy(
+            Qt.HighDpiScaleFactorRoundingPolicy.PassThrough)
+    except (AttributeError, TypeError):
+        pass
 
     app = QApplication(sys.argv)
     app.setApplicationName("CamRelay")

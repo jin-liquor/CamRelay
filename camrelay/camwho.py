@@ -101,7 +101,7 @@ def _pretty_name(key: str) -> str:
     """把注册表里的键名换成人话。
 
     NonPackaged 下是 exe 全路径用 ``#`` 代替反斜杠，例如
-    ``C:#Users#fan#AppData#Local#...\ffmpeg.exe``；打包应用是包族名。
+    ``C:#Users#<用户名>#AppData#Local#...\ffmpeg.exe``；打包应用是包族名。
     """
     name = key.replace("#", "\\")
     m = re.search(r"([^\\/]+\.exe)$", name, re.IGNORECASE)

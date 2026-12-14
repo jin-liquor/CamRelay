@@ -2,46 +2,105 @@
 from __future__ import annotations
 
 import numpy as np
-from PyQt5.QtCore import Qt, QRect
+from PyQt5.QtCore import Qt, QRect, pyqtSignal
 from PyQt5.QtGui import QImage, QPainter, QColor, QFont
-from PyQt5.QtWidgets import QWidget, QSizePolicy
+from PyQt5.QtWidgets import QDialog, QVBoxLayout, QWidget, QSizePolicy
 
 from . import theme
+
+
+class _FullscreenDialog(QDialog):
+    """独立全屏镜像窗口，避免挪动业务布局中的原视频控件。"""
+
+    def __init__(self, source: "VideoWidget"):
+        super().__init__(None)
+        self.source = source
+        self.setWindowTitle("CamRelay 视频")
+        self.setWindowFlags(Qt.Window | Qt.FramelessWindowHint)
+        self.setStyleSheet("background: #000000;")
+        self.video = VideoWidget(self)
+        self.video.setMinimumSize(1, 1)
+        self.video.fullscreenRequested.connect(self.close)
+        root = QVBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.addWidget(self.video)
+        if source._img is None:
+            self.video.clear(source._placeholder)
+        else:
+            self.video.set_frame(source._buf, source._img.width(), source._img.height())
+
+    def keyPressEvent(self, event):
+        if event.key() in (Qt.Key_Escape, Qt.Key_F11):
+            self.close()
+            return
+        super().keyPressEvent(event)
+
+    def closeEvent(self, event):
+        self.source._fullscreen_dialog = None
+        super().closeEvent(event)
 
 
 class VideoWidget(QWidget):
     """按比例缩放绘制一帧 RGB 图像，黑边留白居中。"""
 
+    fullscreenRequested = pyqtSignal()
+
     def __init__(self, parent=None):
         super().__init__(parent)
         self._img: QImage | None = None
-        # QImage 用 arr.data 构造时**不拷贝像素**，只存指针。
-        # 必须把 numpy 数组也留一份引用，否则数组被 GC 回收后
-        # QImage 指向野内存，paintEvent 一画就段错误（踩过一次）。
         self._buf: np.ndarray | None = None
         self._placeholder = "未连接"
+        self._fullscreen_dialog: _FullscreenDialog | None = None
         self.setMinimumSize(320, 180)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self.setAttribute(Qt.WA_OpaquePaintEvent, True)
-        theme.register(self.update)          # 切主题时重画底色与占位文字
+        self.setToolTip("双击视频进入全屏，按 Esc 退出")
+        theme.register(self.update)
 
     def set_frame(self, arr: np.ndarray, w: int, h: int) -> None:
-        # arr 是 rgb24，必须 contiguous，否则 QImage 会画歪
         if not arr.flags["C_CONTIGUOUS"]:
             arr = np.ascontiguousarray(arr)
-        self._buf = arr                      # 保命引用，见 __init__ 注释
+        self._buf = arr
         self._img = QImage(arr.data, w, h, w * 3, QImage.Format_RGB888)
         self.update()
+        dialog = self._fullscreen_dialog
+        if dialog is not None:
+            dialog.video.set_frame(arr, w, h)
 
     def clear(self, text: str = "未连接") -> None:
         self._img = None
         self._buf = None
         self._placeholder = text
         self.update()
+        dialog = self._fullscreen_dialog
+        if dialog is not None:
+            dialog.video.clear(text)
+
+    def show_fullscreen(self) -> None:
+        if self._fullscreen_dialog is not None:
+            self._fullscreen_dialog.activateWindow()
+            return
+        dialog = _FullscreenDialog(self)
+        self._fullscreen_dialog = dialog
+        screen = self.screen()
+        if screen is None:
+            screen = self.window().screen()
+        geometry = screen.availableGeometry() if screen else None
+        if geometry is not None:
+            dialog.setGeometry(geometry)
+        else:
+            dialog.showMaximized()
+        dialog.showFullScreen()
+        dialog.video.setFocus(Qt.OtherFocusReason)
+
+    def mouseDoubleClickEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self.show_fullscreen()
+            self.fullscreenRequested.emit()
+        super().mouseDoubleClickEvent(event)
 
     def paintEvent(self, ev):
         p = QPainter(self)
-        # 视频区永远是黑的（亮色主题下也不刺眼），只有占位文字跟主题走
         p.fillRect(self.rect(), QColor(theme.color("video.bg", "#000000")))
         if self._img is None or self._img.isNull():
             p.setPen(QColor(theme.color("fg.subtle", "#8c959f")))

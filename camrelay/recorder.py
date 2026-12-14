@@ -24,10 +24,23 @@
 * 本地 crf23 g60 录制：PSNR 48.9，约 1018 kbps —— 画质优先，硬盘便宜。
 * 上传 900k + ``ref=1:bframes=0:keyint=30``：PSNR 44.7，410 MB/h。
   比本地码率低约 40%（流量省 40%）；且 ref=1 / 无 B 帧 / 1 秒一个 IDR，
-  丢一个包最多花屏 1 秒就恢复（原来 g=60 要等 2 秒，长参考链让绿块更久）。
+  丢包后最多花屏 1 秒就恢复（原来 g=60 要等 2 秒，长参考链让绿块更久）。
 * CPU（12 核，720p30 20 秒）：单编码 crf26 峰值 281%，双编码 crf23+900k
   峰值 234% —— 分离两路**没有** CPU 代价，第二路用 ultrafast/ref1 很便宜。
+
+带宽天花板（2026-12-04 实测，决定了上面默认值为什么是 600k 而不是 900k）
+-------------------------------------------------------------------------
+云端服务器出口实测只有 **353 KB/s ≈ 2.8 Mbps**（ssh 传输 20 MB 实测；同时
+CPU 仅 3%、磁盘 582 MB/s，都不是瓶颈 —— 瓶颈就是出网带宽）。MediaMTX 只转发
+不转码，所以「N 个人同时看」的代价就是 N × 推流码率：
+
+    可支撑人数 ≈ 出口带宽 ÷ (视频码率 + 音频码率)
+
+900k + 64k = 964 kbps 时，2.8 Mbps 只够 2.9 个人；降到 600k + 32k = 632 kbps
+后够 4.4 个人，配合 ``maxReaders: 4`` 正好把出口吃满而不过载。
+这是**缓解不是根治**：真要更多人同时看，只能升带宽或改架构。
 """
+
 from __future__ import annotations
 
 import os
@@ -64,11 +77,13 @@ class RecordOptions:
     segment_seconds: int = 3600
     out_dir: str = ""
     has_audio: bool = True
-    # ---- 上传：码率优先（流量贵）。900k 实测 PSNR 44.7，410 MB/h。
-    push_bitrate_k: int = 900
+    # ---- 上传：码率优先（流量贵）。默认 600k，见下方「带宽天花板」说明。
+    push_bitrate_k: int = 600
     # 1 秒一个 IDR + ref=1 + 无 B 帧 → 丢包最多花屏 1 秒
     upload_keyint: int = 30
-    push_audio_k: int = 64
+    # 上传音频 32k：语音/环境声够用，比原来的 64k 省一半。
+    # 600k + 32k = 632 kbps，是「服务器 2.8 Mbps 出口 ÷ 4 人」的预算来源。
+    push_audio_k: int = 32
 
 
 class Recorder:
@@ -96,11 +111,30 @@ class Recorder:
         self._noise = 0                 # 被吞掉的时间戳警告条数
         self._holder_logged = False     # 本轮是否已报告过占用者
         self._state = "idle"
+        # ---- 推流开关热切换（set_push）--------------------------------- #
+        # tee 的 slave 列表在 ffmpeg 启动时就固定了，运行中无法增删输出，
+        # 所以「录制中开/关推流」只能重启采集进程：本地输出目录、分段模板
+        # 都不变，本地录制保持连续（同一条 cam_*.ts 序列继续），代价是重启
+        # 期间有约 1-3 秒断点（相机被重新打开）。见 set_push()。
+        # _push_gen 递增一次 = 需要按新的推流状态重起一轮采集。
+        self._push_gen = 0
+        self._push_error = ""
 
     # ------------------------------------------------------------------ #
     @property
     def state(self) -> str:
         return self._state
+
+    @property
+    def push_enabled(self) -> bool:
+        """当前是否在向云端推流（供界面/云端回执查询）。"""
+        return bool(self._push_enabled and self._push_url)
+
+    @property
+    def upload_kbps(self) -> int:
+        """上传路的总码率预算（视频 + 音频），用于日志与带宽核算。"""
+        audio = self.opts.push_audio_k if self.opts.has_audio else 0
+        return int(self.opts.push_bitrate_k) + int(audio)
 
     def _set_state(self, st: str, msg: str = "") -> None:
         self._state = st
@@ -195,6 +229,8 @@ class Recorder:
                     "-c:v", "libx264",
                     "-preset", "ultrafast",          # 上传路编码便宜
                     "-tune", "zerolatency",
+                    # 2-pass 不做，用 capped CBR：maxrate == bitrate 保证不会
+                    # 在复杂画面冲高峰把 2.8 Mbps 出口挤爆。
                     "-b:v", f"{kb}k",
                     "-maxrate", f"{kb}k",
                     "-bufsize", f"{kb * 4 // 3}k",
@@ -225,14 +261,112 @@ class Recorder:
         self._cred = cred
         self._camcode = camcode
         self._push_enabled = bool(push and cred and camcode)
+        self._push_error = ""
         self._push_url = (
             cred.srt_publish_url(camcode) if self._push_enabled else ""
         )
         self._stop.clear()
+        self._push_gen = 0
         self._backoff = 1.0
         self._thread = threading.Thread(target=self._run_loop, daemon=True,
                                        name="RecorderLoop")
         self._thread.start()
+
+    # ------------------------------------------------------------------ #
+    # 推流热开关
+    # ------------------------------------------------------------------ #
+    def set_push(self, enabled: bool) -> bool:
+        """在**本地录制不中断**的前提下开/关推流。
+
+        实现取舍（必须知道）
+        -------------------
+        ffmpeg 的 tee 输出列表是启动参数，运行中不能追加 slave，所以这里
+        只能「改状态 + 热重启采集进程」：
+        * 本地输出目录、分段模板（``cam_%Y%m%d_%H%M%S.ts``）完全不变，
+          重启后继续写同一个目录，归档/索引逻辑不用改；
+        * 代价是重启期间有约 1-3 秒的本地录制断点（相机需要重新打开），
+          断点处会多出一个分段文件；
+        * 设备被其他程序占用等情况下重启可能失败，此时会进入既有重连
+          循环，不会让录制永久停掉。
+
+        返回 True 表示状态已切换（重启是异步的）；False 表示请求无效
+        （要开推流但凭证/口令不全）。无效请求只记录错误状态，不抛异常。
+        """
+        enabled = bool(enabled)
+        if enabled and not self._can_push():
+            return False
+        if enabled == self.push_enabled:
+            # 状态没变，但推流曾经失败过（例如断网重连失败）也允许重试一次
+            if not (enabled and self._push_error):
+                return True
+        self._push_enabled = enabled
+        self._push_error = ""
+        if enabled:
+            assert self._cred is not None
+            self._push_url = self._cred.srt_publish_url(self._camcode)
+        else:
+            self._push_url = ""
+        reason = "开启推流" if enabled else "关闭推流"
+        th = self._thread
+        if th is None or not th.is_alive():
+            # 没在录制：只记状态，下次 start() 按此生效，不要凭空拉一个进程
+            self.on_log(f"[recorder] {reason}（当前未录制，下次开始时生效）")
+            return True
+        self._push_gen += 1          # 让 _run_loop 收尾后按新配置重起
+        self.on_log(f"[recorder] {reason}：本地录制继续，重启采集进程")
+        self._restart_for_reload()
+        return True
+
+    def stop_push(self) -> bool:
+        """等价于 ``set_push(False)``：只停推流，本地录制继续。"""
+        return self.set_push(False)
+
+    def _can_push(self) -> bool:
+        """开推流前校验 cred / camcode / 加密口令是否齐全。"""
+        cred = self._cred
+        missing = []
+        if cred is None:
+            missing.append("ServerKey")
+        if not self._camcode:
+            missing.append("CamCode")
+        if cred is not None and not cred.srt_pub_pass:
+            missing.append("SRT 加密口令")
+        if missing:
+            self._push_error = "缺少" + "、".join(missing)
+            self.on_log(f"[recorder] 无法开启推流：{self._push_error}")
+            self._set_state(self._state, f"推流不可用（{self._push_error}）")
+            return False
+        return True
+
+    def _restart_for_reload(self) -> None:
+        """让正在跑的 ffmpeg 退出，由 _run_loop 用新的 build_cmd 重起。
+
+        正常发 ``q`` 收尾（写 footer、释放相机）；3 秒没走完就 kill，
+        因为用户点「开推流」在等画面，不能让旧进程拖住。
+        这个等待放在后台线程里：set_push() 可能从 GUI 主线程调用，
+        绝不能在主线程上同步等 3 秒。
+        """
+        threading.Thread(target=self._restart_for_reload_blocking,
+                         daemon=True, name="RecorderReload").start()
+
+    def _restart_for_reload_blocking(self) -> None:
+        proc = self._proc
+        if proc is None or proc.poll() is not None:
+            return
+        try:
+            if proc.stdin is not None:
+                proc.stdin.write(b"q")
+                proc.stdin.flush()
+        except Exception:
+            pass
+        try:
+            proc.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            try:
+                proc.kill()
+                proc.wait(timeout=3)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
 
     def stop(self, timeout: float = 6.0) -> None:
         self._stop.set()
@@ -279,12 +413,17 @@ class Recorder:
         """守护循环：进程退出 → 指数退避重启。"""
         while not self._stop.is_set():
             try:
-                self._spawn_once()
+                ran_gen = self._spawn_once()
             except FileNotFoundError as exc:
                 self._set_state("error", str(exc))
                 return
             if self._stop.is_set():
                 break
+            # 这一轮跑着的时候推流开关被改过（set_push 会主动让旧进程收尾）：
+            # 立刻按新配置重起，不走退避、不报「进程退出」。
+            if ran_gen != self._push_gen:
+                self.on_log("[recorder] 推流状态已切换，按新配置重启采集")
+                continue
             # 正常退出（例如设备被抢占后 ffmpeg 立即退出）
             wait = self._backoff
             # 只查一次占用者：每轮都查注册表会拖慢重连节奏，日志也吵
@@ -315,8 +454,12 @@ class Recorder:
         except Exception as exc:      # 查占用者失败绝不能妨碍录制
             self.on_log(f"[camera] 无法检测占用者：{exc}")
 
-    def _spawn_once(self) -> None:
+    def _spawn_once(self) -> int:
+        """跑一轮采集直到 ffmpeg 退出，返回本轮使用的推流代次。"""
         self._holder_logged = False
+        # 记住本次采集用的推流代次：跑的过程中 set_push() 会 +1，
+        # 读循环据此立刻停读旧进程，交给 _run_loop 按新配置重起。
+        gen = self._push_gen
         cmd = self.build_cmd()
         shown = _mask(subprocess.list2cmdline(cmd))
         if len(shown) > 400:
@@ -351,13 +494,23 @@ class Recorder:
                 pass
 
         started = time.time()
-        tag = "（含推流）" if self._push_enabled else ""
+        tag = "（含推流）" if self._push_enabled else "（仅录制）"
         self._set_state("recording", "录制中" + tag)
+        if self._push_enabled:
+            # 把带宽账打进日志，方便和服务器实测出口（353 KB/s）对账
+            self.on_log(
+                f"[recorder] 上传 ≈ {self.upload_kbps} kbps"
+                f"（视频 {self.opts.push_bitrate_k} + 音频 "
+                f"{self.opts.push_audio_k if self.opts.has_audio else 0}）"
+                f" ≈ {self.upload_kbps * 3600 / 8 / 1024:.0f} MB/时·人")
 
         # 读输出：解析成功标志 / 错误
         assert proc.stdout is not None
         for raw in iter(proc.stdout.readline, b""):
             if self._stop.is_set():
+                break
+            # 推流开关切换：别再读旧进程的输出，直接收尾换新的
+            if self._push_gen != gen:
                 break
             line = _ANSI.sub("", raw.decode("utf-8", "replace")).rstrip()
             if not line:
@@ -378,9 +531,19 @@ class Recorder:
                 self._backoff = 1.0
                 if time.time() - started > 10:
                     self._set_state("recording", "录制中" + tag)
+        if self._push_gen != gen and not self._stop.is_set():
+            # 主动切换推流：让旧 ffmpeg 收尾（否则它会继续写着，新进程
+            # 起来后两个进程抢同一个摄像头，必有一个 Could not run graph）
+            try:
+                if proc.stdin is not None:
+                    proc.stdin.write(b"q")
+                    proc.stdin.flush()
+            except Exception:
+                pass
         proc.wait()
         # 记录新增分段
         self._scan_new_segments()
+        return gen
 
     def _scan_new_segments(self) -> None:
         d = Path(self.opts.out_dir)

@@ -135,6 +135,11 @@ class RoomTile(QWidget):
         self.status.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
         # 用文字而不是 emoji：🔊 在部分 Windows 字体下会渲染成空方块。
         # 宽度给够，否则"有声"两个字会挤在一起看不出是什么。
+        self.btn_fullscreen = QPushButton("全屏")
+        self.btn_fullscreen.setObjectName("compact")
+        self.btn_fullscreen.setFixedHeight(26)
+        self.btn_fullscreen.setToolTip("全屏显示该成员视频，按 Esc 退出")
+        self.btn_fullscreen.clicked.connect(self.video.show_fullscreen)
         self.btn_mute = QPushButton("有声")
         self.btn_mute.setCheckable(True)
         self.btn_mute.setFixedSize(52, 26)
@@ -148,6 +153,7 @@ class RoomTile(QWidget):
         head = QHBoxLayout()
         head.setContentsMargins(6, 4, 6, 4)
         head.addWidget(self.title, 1)
+        head.addWidget(self.btn_fullscreen)
         head.addWidget(self.btn_mute)
         head.addWidget(self.status)
         layout = QVBoxLayout(self)
@@ -206,6 +212,7 @@ class RoomView(QWidget):
         # 已判定连不上的成员 -> 当时用的 spec。spec 变了（对方开推了）才重试，
         # 否则每轮心跳都重建播放器，就成了满屏 404 刷日志。
         self._player_failed: dict[str, tuple[str, int, int]] = {}
+        self._last_player_sync_key = None
         self._room_recorders: dict[str, RoomStreamRecorder] = {}
         self._room_record_specs: dict[str, str] = {}
         self._room_record_paths: dict[str, Path] = {}
@@ -298,15 +305,9 @@ class RoomView(QWidget):
         record_row.addWidget(self.lb_record, 1)
         form.body.addLayout(record_row)
         form.setVisible(False)
-        self.btn_settings = QPushButton("设置")
-        self.btn_settings.setCheckable(True)
-        self.btn_settings.setToolTip("展开或收起成员名、流标识、加入房间和录制设置")
-        self.btn_settings.toggled.connect(form.setVisible)
-        self.btn_settings.toggled.connect(
-            lambda checked: self.btn_settings.setText("收起设置" if checked else "设置"))
 
         info = Card()
-        info_row = QHBoxLayout()
+        identity_row = QHBoxLayout()
         self.lb_room = QLabel("尚未加入房间")
         self.lb_room.setObjectName("bigState")
         self.lb_code = QLabel("")
@@ -319,14 +320,22 @@ class RoomView(QWidget):
         self.btn_refresh_code.setObjectName("compact")
         self.btn_refresh_code.clicked.connect(self.refresh_default_room)
         self.btn_leave = QPushButton("退出房间")
-        self.btn_leave.setObjectName("compact")
+        self.btn_leave.setObjectName("danger")
         self.btn_leave.clicked.connect(self.leave_room)
         self.btn_leave.setEnabled(False)
         self.btn_refresh_code.setEnabled(False)
+        identity_row.addWidget(self.lb_room)
+        identity_row.addWidget(self.lb_code)
+        identity_row.addStretch(1)
+        identity_row.addWidget(self.btn_copy)
+        identity_row.addWidget(self.btn_refresh_code)
+        identity_row.addWidget(self.btn_leave)
+        info.body.addLayout(identity_row)
+
+        action_row = QHBoxLayout()
         self.chk_mute = QCheckBox("全局静音")
         self.chk_mute.setToolTip("关闭所有聊天室声音")
         self.chk_mute.toggled.connect(self._sync_players)
-        # 推流开关放在最显眼的位置：用户一进聊天室就该看到"我现在没在推流"。
         self.chk_room_push = QCheckBox("开启推流")
         self.chk_room_push.setToolTip(
             "进入聊天室默认不推流。勾选后开始把摄像头推到云端，"
@@ -340,21 +349,25 @@ class RoomView(QWidget):
         self.btn_side_toggle.setChecked(True)
         self.btn_side_toggle.setToolTip("显示 / 隐藏右侧成员列表，把空间让给画面")
         self.btn_side_toggle.toggled.connect(self._toggle_side)
+        self.btn_settings = QPushButton("设置")
+        self.btn_settings.setObjectName("compact")
+        self.btn_settings.setCheckable(True)
+        self.btn_settings.setToolTip("展开或收起成员名、流标识、加入房间和录制设置")
+        self.btn_settings.toggled.connect(form.setVisible)
+        self.btn_settings.toggled.connect(
+            lambda checked: self.btn_settings.setText("收起设置" if checked else "设置"))
+        action_row.addWidget(self.chk_room_push)
+        action_row.addWidget(self.lb_push)
+        action_row.addSpacing(12)
+        action_row.addWidget(self.chk_mute)
+        action_row.addStretch(1)
+        action_row.addWidget(self.btn_side_toggle)
+        action_row.addWidget(self.btn_settings)
+        info.body.addLayout(action_row)
         self.lb_notice = QLabel("")
         self.lb_notice.setObjectName("subtle")
-        info_row.setSpacing(4)
-        info_row.addWidget(self.lb_room)
-        info_row.addWidget(self.lb_code)
-        info_row.addWidget(self.btn_copy)
-        info_row.addWidget(self.btn_refresh_code)
-        info_row.addWidget(self.btn_leave)
-        info_row.addWidget(self.chk_room_push)
-        info_row.addWidget(self.lb_push)
-        info_row.addWidget(self.btn_side_toggle)
-        info_row.addWidget(self.btn_settings)
-        info_row.addWidget(self.chk_mute)
-        info_row.addWidget(self.lb_notice, 1)
-        info.body.addLayout(info_row)
+        self.lb_notice.setWordWrap(True)
+        info.body.addWidget(self.lb_notice)
         outer.addWidget(info)
         outer.addWidget(form)
 
@@ -591,32 +604,39 @@ class RoomView(QWidget):
             pass
 
     def _apply_members(self, members: list[dict[str, Any]]):
+        signature = tuple(sorted((
+            str(m.get("member_id", "")), str(m.get("name", "未命名")),
+            bool(m.get("online", False)), bool(m.get("streaming", False)),
+            str(m.get("read_url", "")),
+        ) for m in members))
+        changed = signature != getattr(self, "_members_signature", None)
+        if not changed:
+            return
+        self._members_signature = signature
         previous = {m.get("member_id", "") for m in self._members}
         self._members = list(members)
         current = {m.get("member_id", "") for m in self._members}
         for member_id in previous - current:
             player = self._players.pop(member_id, None)
             self._player_tokens.pop(member_id, None)
+            self._player_specs.pop(member_id, None)
             if player:
                 threading.Thread(target=self._stop_player, args=(player,), daemon=True).start()
             if self._selected == member_id:
                 self._selected = ""
                 self._notice("有成员已离开房间")
-        self.member_list.clear()
-        for member in self._members:
-            status = "在线" if member.get("online", False) else "离线"
-            streaming = " · 推流中" if member.get("streaming") else " · 未推流"
-            item = QListWidgetItem(f"{member.get('name', '未命名')}  [{status}{streaming}]")
-            item.setData(Qt.UserRole, member.get("member_id", ""))
-            self.member_list.addItem(item)
-        if previous != current:
-            self._rebuild_grid()
-        else:
+        self.member_list.setUpdatesEnabled(False)
+        try:
+            self.member_list.clear()
             for member in self._members:
-                tile = self._tiles.get(member.get("member_id", ""))
-                if tile:
-                    tile.name = member.get("name", "未命名")
-                    tile.title.setText(tile.name)
+                status = "在线" if member.get("online", False) else "离线"
+                streaming = " · 推流中" if member.get("streaming") else " · 未推流"
+                item = QListWidgetItem(f"{member.get('name', '未命名')}  [{status}{streaming}]")
+                item.setData(Qt.UserRole, member.get("member_id", ""))
+                self.member_list.addItem(item)
+        finally:
+            self.member_list.setUpdatesEnabled(True)
+        self._rebuild_grid()
         self._sync_players()
         self._sync_room_recording(self.chk_room_record.isChecked())
 

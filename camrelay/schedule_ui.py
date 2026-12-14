@@ -6,7 +6,7 @@ import datetime as _dt
 from PyQt5.QtCore import Qt, QTime, pyqtSignal
 from PyQt5.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QLabel, QLineEdit,
-    QPushButton, QListWidget, QCheckBox, QTimeEdit, QDoubleSpinBox,
+    QPushButton, QListWidget, QCheckBox,
     QSplitter, QMessageBox, QListWidgetItem,
 )
 
@@ -15,7 +15,7 @@ from .scheduler import (
     ScheduleConfig, ScheduleRule, TimeWindow, WEEKDAY_NAMES,
     save_schedule,
 )
-from .widgets import Card
+from .widgets import Card, NumericField, TimeField
 
 
 class SchedulePage(QWidget):
@@ -39,17 +39,11 @@ class SchedulePage(QWidget):
 
         # --- 顶部：存储策略 ---
         keep = Card("存储策略", "录像保留与磁盘水位")
-        self.sp_days = QDoubleSpinBox()
-        self.sp_days.setRange(0.0, 365.0)
-        self.sp_days.setDecimals(1)
-        self.sp_days.setValue(self.cfg.keep_days)
-        self.sp_days.setSuffix(" 天")
+        self.sp_days = NumericField(self.cfg.keep_days, 0.0, 365.0,
+                                    step=1.0, suffix=" 天", decimals=1)
         self.sp_days.setToolTip("0 表示不自动删除。超期录像会在归档后被清理。")
-        self.sp_free = QDoubleSpinBox()
-        self.sp_free.setRange(0.5, 200.0)
-        self.sp_free.setDecimals(1)
-        self.sp_free.setValue(self.cfg.min_free_gb)
-        self.sp_free.setSuffix(" GB")
+        self.sp_free = NumericField(self.cfg.min_free_gb, 0.5, 200.0,
+                                    step=0.5, suffix=" GB", decimals=1)
 
         self.btn_save = QPushButton("保存设置")
         self.btn_save.setObjectName("primary")
@@ -147,10 +141,8 @@ class SchedulePage(QWidget):
         grid.addWidget(QLabel("时段"), 2, 0)
         tw = QHBoxLayout()
         tw.setSpacing(6)
-        self.tm_start = QTimeEdit(QTime(9, 0))
-        self.tm_start.setDisplayFormat("HH:mm")
-        self.tm_end = QTimeEdit(QTime(18, 0))
-        self.tm_end.setDisplayFormat("HH:mm")
+        self.tm_start = TimeField(QTime(9, 0))
+        self.tm_end = TimeField(QTime(18, 0))
         tw.addWidget(self.tm_start)
         tw.addWidget(QLabel("至"))
         tw.addWidget(self.tm_end)

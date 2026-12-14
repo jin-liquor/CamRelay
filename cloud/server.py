@@ -15,9 +15,9 @@
 
 接口：
     POST /api/v1/trigger   {camcode, duration_min, push}   观看端发起
-    POST /api/v1/stop      {camcode}                       观看端停止
+    POST /api/v1/stop      {camcode, stop_record, stop_push} 观看端停止
     GET  /api/v1/poll?camcode=XXXX&wait=20                 发送端长轮询取命令
-    POST /api/v1/ack       {camcode, cmd_id, stage, detail} 发送端回报
+    POST /api/v1/ack       {camcode, cmd_id, stage, detail, push} 发送端回报
     GET  /api/v1/state?camcode=XXXX                        双方查询状态
     GET  /healthz
 """
@@ -98,6 +98,81 @@ def _slot(camcode: str) -> dict:
 
 def _log(msg: str) -> None:
     print(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {msg}", flush=True)
+
+
+def _as_bool(value, default: bool) -> bool:
+    """宽松解析 JSON 里的布尔：老客户端/手写 curl 可能传 "false"、0、"0"。
+
+    不能直接用 ``bool("false")`` —— 那是 True，会让「只停推流」变成全停。
+    """
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    if isinstance(value, str):
+        v = value.strip().lower()
+        if v in ("1", "true", "yes", "on"):
+            return True
+        if v in ("0", "false", "no", "off", ""):
+            return False
+    return default
+
+
+def _stop_flags(body: dict) -> tuple[bool, bool]:
+    """解析 /api/v1/stop 的停止语义，返回 (stop_record, stop_push)。
+
+    * 只传 stop_push=True -> 仅关推流，录制继续；
+    * stop_record=True     -> 全停（推流必然一起停）；
+    * 两个都不传（老客户端）-> 全停，向后兼容；
+    * 只传 stop_record=False 且没传 stop_push -> 视为只关推流（意图明确）。
+    """
+    has_record = "stop_record" in body
+    has_push = "stop_push" in body
+    if not has_record and not has_push:
+        return True, True                      # 旧客户端：全停
+    stop_record = _as_bool(body.get("stop_record"), False) if has_record else False
+    stop_push = _as_bool(body.get("stop_push"), False) if has_push else False
+    if stop_record:
+        # 停录制必然连带停推流：录制进程就是推流进程
+        return True, True
+    if not has_push:
+        # 只说了「不停录制」——那就是只想停推流
+        return False, True
+    if not stop_push:
+        # 两个都 False：什么都不用做，但仍回一条命令让发送端回报当前状态
+        return False, False
+    return False, True
+
+
+# --------------------------------------------------------------------------- #
+# 观看人数（reader 数）查询
+# --------------------------------------------------------------------------- #
+# 与 path 的路由一致：camcode 归一化后就是 MediaMTX 里的 path 名（小写）
+# 前缀 live/。见 rooms.py 的 MEDIA_PATH_PREFIX。
+_MAX_READERS_FALLBACK = int(os.environ.get("CR_MAX_READERS", "4"))
+
+
+def _reader_info(camcode: str) -> tuple[int, int]:
+    """返回 (当前观看人数, 并发上限)。
+
+    尽量复用 rooms 里带缓存的查询，避免每个 /state 都同步打一次管理 API。
+    查不到就返回 (0, 上限)，绝不编造——客户端看到 0 与满员判定会自然
+    退回到「按 400 判断」的老路径。
+    """
+    cam = (camcode or "").strip().upper()
+    if not cam:
+        return 0, _MAX_READERS_FALLBACK
+    try:
+        readers = _rooms.reader_count(cam.lower())
+    except Exception:      # noqa: BLE001 管理 API 出问题绝不能影响 /state
+        readers = 0
+    capacity = _rooms.max_readers() if hasattr(_rooms, "max_readers") \
+        else _MAX_READERS_FALLBACK
+    try:
+        capacity = int(capacity)
+    except (TypeError, ValueError):
+        capacity = _MAX_READERS_FALLBACK
+    return max(0, int(readers)), max(0, capacity)
 
 
 # --------------------------------------------------------------------------- #
@@ -235,6 +310,15 @@ class Handler(BaseHTTPRequestHandler):
                         _save()
                 out = {"camcode": cam, "state": st,
                        "pending": bool(slot["cmd"]), "now": now}
+                # ---- 观看人数信息 -------------------------------------------------
+                # 客户端最需要区分的是：「我连不上是因为人满了，还是网络/对方没推」。
+                # 之前它只能拿到 400，分不清；这里把 MediaMTX 的 readerCount 与
+                # 配置的 maxReaders 一起给出，客户端就能自己判断并给出准确提示。
+                # 注意：这一切在锁外查（管理 API 有网络往返），避免阻塞写路径。
+            readers, capacity = _reader_info(cam)
+            out["readers"] = readers
+            out["max_readers"] = capacity
+            out["readers_full"] = bool(capacity and readers >= capacity)
             self._reply(200, out)
             return
 
@@ -301,6 +385,7 @@ class Handler(BaseHTTPRequestHandler):
                 slot["state"] = {
                     "phase": "requested", "cmd_id": cmd["cmd_id"],
                     "duration_min": minutes, "since": _now(), "detail": "",
+                    "push": push,
                 }
                 _save()
             _log(f"trigger {cam} {minutes}min push={push} id={cmd['cmd_id']}")
@@ -314,7 +399,13 @@ class Handler(BaseHTTPRequestHandler):
             if not cam:
                 self._reply(400, {"error": "camcode required"})
                 return
+            # 停止语义（与发送端 Recorder.set_push / gui._apply_remote_command 对齐）：
+            #   stop_push=True,  stop_record=False -> 只关推流，录制继续
+            #   stop_record=True                    -> 全停（推流随录制一起停）
+            #   缺省（老客户端只传 camcode）        -> 等价全停，保持向后兼容
+            stop_record, stop_push = _stop_flags(body)
             cmd = {"cmd_id": uuid.uuid4().hex[:12], "action": "stop",
+                   "stop_record": stop_record, "stop_push": stop_push,
                    "issued_at": _now(), "expires_at": _now() + CONFIG["cmd_ttl"]}
             with _lock:
                 slot = _slot(cam)
@@ -322,7 +413,8 @@ class Handler(BaseHTTPRequestHandler):
                 slot["state"] = {"phase": "stopping", "cmd_id": cmd["cmd_id"],
                                  "since": _now(), "detail": ""}
                 _save()
-            _log(f"stop {cam} id={cmd['cmd_id']}")
+            _log(f"stop {cam} record={stop_record} push={stop_push} "
+                 f"id={cmd['cmd_id']}")
             self._reply(200, {"ok": True, "cmd": cmd})
             return
 
@@ -341,10 +433,14 @@ class Handler(BaseHTTPRequestHandler):
                 st["phase"] = stage
                 st["detail"] = detail
                 st["ts"] = _now()
+                # 推流状态：发送端回报了才更新，没回报就沿用上次的值
+                if "push" in body:
+                    st["push"] = bool(body.get("push"))
                 if body.get("cmd_id"):
                     st["cmd_id"] = str(body["cmd_id"])
                 _save()
-            _log(f"ack {cam} stage={stage} detail={detail[:80]}")
+            _log(f"ack {cam} stage={stage} push={st.get('push')} "
+                 f"detail={detail[:80]}")
             self._reply(200, {"ok": True})
             return
 

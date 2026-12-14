@@ -154,11 +154,101 @@ def _mask(text: str) -> str:
 #   cuda             -> 仅 NVIDIA
 #   qsv              -> Intel 核显，但对驱动/像素格式挑剔，实测常失败
 #   amf              -> 仅 AMD
-# 所以不写死某一个，而是按"覆盖广 -> 专用"的顺序挨个试，第一个真的能
-# 解出帧的才采用，其余情况一律软解。
+#
+# 2026-12-04 重大修正：**绝不在观看期间做 A/B 实测**
+# --------------------------------------------------
+# 旧实现 detect_hwaccel_async() 会在起播后在后台跑完整 A/B：
+#   baseline 2 轮 × (2s 稳定 + 2.5s 采样) ≈ 9s，
+#   再对 5 个后端各跑一次 probe(timeout 20s) + 2 轮采样 ≈ 每个 ~29s。
+# 最坏路径 60 秒以上，而且**每次探测都新开一条 RTSP 连接**：
+#   * 抢观看端的出口带宽与 CPU → 首次进房卡顿（用户反馈"首次卡、重进就好"）；
+#   * 更严重：它会占用一个 maxReaders 名额，可能把真人观看者挤掉。
+# 现在改成：起播路径上**零探测**，只用已落盘的静态结论。
+# A/B 实测只在用户显式点「检测硬件解码」时跑（detect_hwaccel 保留该能力）。
+# --------------------------------------------------------------------------- #
 _HW_CANDIDATES = ("d3d11va", "dxva2", "cuda", "amf", "qsv")
+# url -> 后端名（"" 表示软解）。进程内缓存，真正跨进程靠下面的持久化。
 _HW_CACHE: dict[str, str | None] = {}
 _HW_PENDING: set[str] = set()
+
+# 持久化文件名（放在配置目录旁），内容是 {"key": ..., "backend": ...}
+_HW_CACHE_FILE = "hwaccel.json"
+# 只有「同一版 ffmpeg + 同一台机器」的结论才可复用：
+# 换 ffmpeg 版本可能换了解码器实现，换机器（GPU 不同）结论直接失效。
+_HW_CACHE_SCHEMA = 1
+_hw_disk_lock = None
+
+
+def _hw_disk_path() -> Path:
+    """缓存落在用户配置目录；拿不到就落到程序目录。"""
+    try:
+        from .credentials import config_dir
+        return config_dir() / _HW_CACHE_FILE
+    except Exception:
+        return _app_dir() / _HW_CACHE_FILE
+
+
+def _hw_cache_key(sample_url: str) -> str:
+    """缓存键 = ffmpeg 版本 + 协议 + 主机 + 路径。
+
+    **绝不把整条 URL 写进文件**：SRT 的 streamid / RTSP URL 里都带账号密码
+    和加密口令，落盘等于泄露。这里把 userinfo 和 query 全部剥掉，只留
+    能区分"哪一路流"的部分（path 影响码率与分辨率，进而影响解码开销）。
+    """
+    major, minor = ffmpeg_version()
+    probe = (sample_url or "").split("?", 1)[0]
+    # 去掉 scheme://user:pass@ 里的 user:pass
+    m = re.match(r"^([a-zA-Z][\w+.\-]*://)([^/@]*@)?(.*)$", probe)
+    if m:
+        probe = m.group(1) + m.group(3)
+    return f"v{major}.{minor}|{probe}"
+
+
+def _load_hw_cache() -> str | None:
+    """读落盘结论；没有/损坏/版本不符都返回 None（= 未知，不是软解）。"""
+    global _hw_disk_lock
+    try:
+        import json
+        import threading
+        if _hw_disk_lock is None:
+            _hw_disk_lock = threading.Lock()
+        path = _hw_disk_path()
+        if not path.is_file():
+            return None
+        with _hw_disk_lock:
+            data = json.loads(path.read_text("utf-8"))
+        if not isinstance(data, dict) or data.get("schema") != _HW_CACHE_SCHEMA:
+            return None
+        if data.get("key") != _hw_cache_key(_last_sample_url or ""):
+            return None
+        backend = data.get("backend")
+        return backend if isinstance(backend, str) else ""
+    except Exception:
+        return None
+
+
+# 记录最近一次用于探测的 URL，供 _load_hw_cache 校验 key 用。
+_last_sample_url: str = ""
+
+
+def _save_hw_cache(sample_url: str, backend: str) -> None:
+    global _hw_disk_lock
+    try:
+        import json
+        import threading
+        if _hw_disk_lock is None:
+            _hw_disk_lock = threading.Lock()
+        path = _hw_disk_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {"schema": _HW_CACHE_SCHEMA, "key": _hw_cache_key(sample_url),
+                   "backend": backend or ""}
+        with _hw_disk_lock:
+            tmp = path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(payload, ensure_ascii=False), "utf-8")
+            os.replace(tmp, path)
+    except Exception:
+        # 配置目录不可写时静默失败：下次启动会重新判定，不影响观看。
+        pass
 
 
 def _decode_cpu_seconds(url: str, extra: list[str], seconds: float,
@@ -242,46 +332,63 @@ def _cpu_seconds(pid: int) -> float | None:
 
 
 def detect_hwaccel_async(sample_url: str) -> None:
-    """在后台线程里跑 detect_hwaccel()，不阻塞首帧。
+    """**已停用**：起播期间不再做硬件解码 A/B 实测。
 
-    首次探测要做 A/B 实测（软解 vs 各硬解后端），要十几秒。放在起播路径上
-    会让用户"点了等半天"，所以只预热缓存；真正用上要等下一次起播/重连。
+    保留函数只为兼容旧调用点（player.py 仍会调它），行为改成：
+    1. 先尝试读落盘结论（首次启动也能立刻拿到，不探测）；
+    2. 读不到就**什么都不做** —— 本次用软解，等用户显式点「检测硬件解码」
+       时再跑真正的 A/B（``detect_hwaccel``）。
+
+    为什么不在这里跑后台探测（2026-12-04 修正）：
+    探测要额外拉流。每个观看者本来就只该有 1 条连接，探测会开第 2 条，
+    既抢带宽（首次进房卡顿的根因），又可能顶掉一个 maxReaders 名额把
+    真人观看者挤下线。
     """
     if not sample_url or sample_url in _HW_CACHE:
         return
-    if sample_url in _HW_PENDING:
-        return
-    _HW_PENDING.add(sample_url)
-
-    def _work():
-        try:
-            detect_hwaccel(sample_url)
-        finally:
-            _HW_PENDING.discard(sample_url)
-
-    import threading as _th
-    _th.Thread(target=_work, daemon=True, name="HwAccelProbe").start()
+    global _last_sample_url
+    _last_sample_url = sample_url
+    disk = _load_hw_cache()
+    if disk is not None:
+        _HW_CACHE[sample_url] = disk or None
 
 
 def cached_hwaccel(sample_url: str) -> str:
-    """只读缓存，绝不触发探测。返回后端名或空串。"""
-    return _HW_CACHE.get(sample_url) or ""
+    """只读缓存，绝不触发探测。返回后端名或空串。
+
+    顺序：进程内缓存 → 落盘结论（解决了"重启后第一路又卡一遍"）。
+    """
+    if sample_url in _HW_CACHE:
+        return _HW_CACHE[sample_url] or ""
+    global _last_sample_url
+    _last_sample_url = sample_url
+    disk = _load_hw_cache()
+    if disk is not None:
+        _HW_CACHE[sample_url] = disk or None
+        return disk or ""
+    return ""
 
 
 def detect_hwaccel(sample_url: str, timeout: float = 20.0) -> str:
     """探测本机最划算的解码方式，返回硬件后端名；软解更划算则返回空串。
 
+    **只在用户显式要求时调用**（例如界面上的「检测硬件解码」按钮）。
+    正常观看路径绝不调用它 —— 它要额外拉好几路流，会抢带宽并占用
+    maxReaders 名额，详见文件顶部说明。
+
     判据有两条，缺一不可：
       1. 真的能解出帧（只看 `ffmpeg -hwaccels` 列表不够，那只是编译支持）；
       2. 实测 CPU 比软解更低。硬解不一定更快 —— 像 d3d11va 解出来的帧在
          显存里，还得 hwdownload 拉回内存再转 RGB，来回拷贝反而更贵。
-    两项都通过才用硬解，否则安静地退回软解，绝不让"换台机器"变卡。
     """
-    if sample_url in _HW_CACHE:
+    if sample_url in _HW_CACHE and _HW_CACHE[sample_url] is not None:
         return _HW_CACHE[sample_url] or ""
 
     if not sample_url:
         return ""
+
+    global _last_sample_url
+    _last_sample_url = sample_url
 
     import subprocess as _sp
     creation = getattr(_sp, "CREATE_NO_WINDOW", 0)
@@ -318,4 +425,6 @@ def detect_hwaccel(sample_url: str, timeout: float = 20.0) -> str:
             break
 
     _HW_CACHE[sample_url] = chosen or None
+    # 落盘：下次启动（含重启程序）直接复用，不再探测
+    _save_hw_cache(sample_url, chosen)
     return chosen

@@ -16,6 +16,25 @@
 
 logLevel: info
 
+# ---- 并发观看相关的缓冲（多观看者防抖，见 README「多观看者并发」）-------- #
+# 实测依据：MediaMTX 是纯转发（不转码），服务器出口带宽 ≈ 推流码率 × 观看人数。
+# 带宽之外，多路同时拉流最先暴露的问题是不必要的缓冲与排队丢失，而不是 CPU。
+#
+# writeQueueSize：每个连接的出包队列长度（必须为 2 的幂）。
+#   默认 512；调到 1024 给多路并发多留一点抖动余量。不是越大越好 ——
+#   队列越长，拥塞时延迟越高（直播场景延迟比"不丢一帧"重要）。
+#   注：v1.22 起 readBufferCount 已弃用并被 writeQueueSize 取代，写旧名只会
+#   在日志里报 deprecation 警告，所以这里直接用新名。
+writeQueueSize: 1024
+# 读写超时保持默认 10s：超时太短会在网络轻微抖动时误断连接，反而更卡。
+readTimeout: 10s
+writeTimeout: 10s
+# SRT 走 UDP。多路并发时 OS 默认的 UDP 收发缓冲（约 64-208KB）容易在突发
+# 码率下溢出丢包，表现为花屏/卡顿。显式给 4MB，代价是每路多占一点内存。
+# 0 表示"用操作系统默认值"。
+udpReadBufferSize: 4194304
+udpWriteBufferSize: 4194304
+
 # 控制 API 只监听本地，由控制服务代理，不对外暴露
 api: yes
 apiAddress: 127.0.0.1:9997
@@ -51,7 +70,10 @@ authInternalUsers:
 # RTSP
 rtsp: yes
 rtspAddress: :8554
-# 只走 TCP：UDP 传输还需额外放行 8000/8001，不值得
+# 只走 TCP：UDP 传输还需额外放行 8000/8001，不值得。
+# 更重要的原因：TCP 有反压，多路并发时不会因为 UDP 丢包花屏；
+# 实测同一路 720p30，RTSP/TCP 能到 25-28 fps，SRT 只有 16 fps。
+# 客户端（camrelay/player.py）也固定带 -rtsp_transport tcp，两端一致。
 rtspTransports: [tcp]
 
 ###############################################
@@ -97,6 +119,14 @@ pathDefaults:
   # 即使不录制，也保留源超时设置，避免推流断开后长时间挂空
   sourceOnDemand: no
   runOnInitRestart: no
+  # ---- 并发观看人数硬上限 ---------------------------------------------- #
+  # 依据：服务器出口实测 353 KB/s ≈ 2.8 Mbps（2026-12-04，ssh 传输 20 MB 实测）。
+  # 600k 档单路 = 视频 600k + 音频 32k ≈ 632 kbps，4 人 ≈ 2.5 Mbps，
+  # 在 2.8 Mbps 里留出约 10% 余量给 TCP/协议开销。
+  # 超过 4 个观看端时，MediaMTX 直接拒绝新读者（读端报错退出），
+  # 而不是让 5 个人一起把 2.8 Mbps 分掉、全体拖成幻灯片。
+  # 想放宽必须先把出口带宽加上去，否则只是把"部分人卡"变成"所有人卡"。
+  maxReaders: 4
   # SRT 端到端 AES-256 加密口令（推流与拉流各一把）
   srtPublishPassphrase: REPLACE_WITH_32_CHAR_PUB_PASSPHRASE
   srtReadPassphrase: REPLACE_WITH_32_CHAR_READ_PASSPHRASE

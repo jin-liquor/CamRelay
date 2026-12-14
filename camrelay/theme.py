@@ -261,8 +261,41 @@ QPushButton {{
     padding: 6px 14px;
 }}
 QPushButton:hover {{ background: {c['btn.hover']}; }}
-QPushButton#compact {{ padding: 4px 8px; }}
+QPushButton:checked {{
+    background: {c['accent.subtle']};
+    color: {c['accent.fg']};
+    border-color: {c['accent.fg']};
+}}
 QPushButton:pressed {{ background: {c['canvas.inset']}; }}
+QPushButton#compact {{ padding: 4px 8px; }}
+QTabWidget::pane {{
+    border: 1px solid {c['border.default']};
+    border-radius: 6px;
+    background: {c['canvas.default']};
+    top: -1px;
+}}
+QTabBar::tab {{
+    color: {c['fg.muted']};
+    background: transparent;
+    border: 1px solid transparent;
+    border-bottom: 2px solid transparent;
+    padding: 7px 12px;
+    margin-right: 2px;
+}}
+QTabBar::tab:hover {{ color: {c['fg.default']}; background: {c['btn.hover']}; }}
+QTabBar::tab:selected {{
+    color: {c['fg.default']};
+    border-bottom-color: {c['accent.fg']};
+    font-weight: 600;
+}}
+QGroupBox {{
+    color: {c['fg.default']};
+    border: 1px solid {c['border.default']};
+    border-radius: 6px;
+    margin-top: 10px;
+    padding: 12px 8px 8px;
+}}
+QGroupBox::title {{ subcontrol-origin: margin; left: 10px; padding: 0 4px; }}
 QPushButton:disabled {{
     color: {c['fg.subtle']};
     background: {c['canvas.subtle']};
@@ -355,6 +388,41 @@ QDoubleSpinBox::up-button, QDoubleSpinBox::down-button {{
     border: none;
 }}
 QTimeEdit::up-button, QTimeEdit::down-button {{ width: 16px; }}
+
+QFrame#numericField {{
+    background: {c['input.bg']};
+    border: 1px solid {c['border.default']};
+    border-radius: 6px;
+    min-height: 30px;
+}}
+QFrame#numericField:focus-within {{ border-color: {c['accent.fg']}; }}
+QPushButton#numericButton {{
+    min-width: 28px;
+    max-width: 34px;
+    min-height: 28px;
+    padding: 0;
+    border: none;
+    border-radius: 4px;
+    background: transparent;
+    color: {c['fg.muted']};
+    font-size: 16px;
+    font-weight: 600;
+}}
+QPushButton#numericButton:hover {{
+    background: {c['btn.hover']};
+    color: {c['fg.default']};
+}}
+QPushButton#numericButton:pressed {{ background: {c['accent.subtle']}; }}
+QLineEdit#numericEdit {{
+    border: none;
+    border-radius: 0;
+    padding: 4px 2px;
+    background: transparent;
+}}
+QLabel#numericSuffix {{
+    color: {c['fg.muted']};
+    padding-right: 3px;
+}}
 
 QCheckBox, QRadioButton {{ spacing: 7px; background: transparent; }}
 QCheckBox::indicator, QRadioButton::indicator {{

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import html
 import os
+import re
 import shutil
 import threading
 import time
@@ -31,7 +32,7 @@ from .recorder import Recorder, RecordOptions, probe_duration
 from .player import Player, PlayerStats, build_stream_url
 from .storage import Storage
 from .video_widget import VideoWidget
-from .widgets import Card, Console
+from .widgets import Card, Console, NumericField
 from .scheduler import Scheduler, load_schedule, save_schedule, ScheduleConfig
 from .schedule_ui import SchedulePage
 from .control import ControlClient, TriggerWatcher, ControlState
@@ -56,6 +57,259 @@ class TaskThread(QThread):
             self.done.emit(self._fn(*self._args, **self._kwargs))
         except Exception as exc:  # noqa: BLE001
             self.failed.emit(f"{type(exc).__name__}: {exc}")
+
+
+class LocalCameraCapture:
+    """从本机 DirectShow 摄像头采集 RGB 帧，不访问网络流或录像文件。"""
+
+    def __init__(self, device: str, on_frame, on_error, width: int = 960,
+                 height: int = 540, fps: int = 24):
+        self.device = device
+        self.on_frame = on_frame
+        self.on_error = on_error
+        self.width = width
+        self.height = height
+        self.out_w = width
+        self.out_h = height
+        self.fps = fps
+        self.process = None
+        self._thread = None
+        self._stop = threading.Event()
+        self._with_video_size = True
+        self._stderr_buffer = bytearray()
+        self._stderr_lock = threading.Lock()
+        self._stderr_thread = None
+
+    def _args(self, with_video_size: bool) -> list[str]:
+        from .ffmpeg_util import ffmpeg
+
+        # dshow 的设备名必须把引号保留在同一个参数里，否则带空格的设备名
+        # 会被 ffmpeg 截断成第一个单词（例如 1080P USB Camera -> 1080P）。
+        input_args = ["-rtbufsize", "64M"]
+        if with_video_size:
+            input_args.extend(["-video_size", "1280x720"])
+        # dshow 的设备名在这里**不能加引号**：我们用列表方式传参，
+        # subprocess 在 Windows 上已有自己的引号规则，再加一层引号会让
+        # ffmpeg 把引号当成设备名的一部分，实测报
+        #   Could not find video device with name ["1080P USB Camera"]
+        # 带空格的设备名直接用 `video=名字 带空格` 即可，ffmpeg 会整体取走。
+        #
+        # 帧率只在"指定尺寸"那一档才显式给：USB 摄像头不同分辨率支持的
+        # 帧率上限差很多（实测 1280x720 只到 10fps，640x480 才有 30fps），
+        # 擅自写死 24 会和尺寸冲突，ffmpeg 直接报
+        #   Could not set video options
+        # 回退档让摄像头用它自己的默认模式，此时不能再塞 -framerate。
+        if with_video_size:
+            input_args.extend(["-framerate", str(self.fps)])
+        input_args.extend(["-i", f"video={self.device}"])
+        return [ffmpeg(), "-hide_banner", "-loglevel", "error", "-f", "dshow",
+                *input_args, "-an", "-vf",
+                # 只等比缩放，**不要 pad**。
+                # 以前这里带 pad=宽:高:居中，把黑边烤进了像素里；而
+                # VideoWidget.paintEvent 本来就会按图片宽高比居中绘制，
+                # 两层留白叠加，画面上就出现很厚的黑框。
+                # 现在只保证"长边不超过目标尺寸"，真实宽高比交给 VideoWidget。
+                f"scale={self.out_w}:{self.out_h}",
+                "-pix_fmt", "rgb24", "-f", "rawvideo", "pipe:1"]
+
+    def _spawn(self, with_video_size: bool):
+        import subprocess
+        creation = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+        process = subprocess.Popen(
+            self._args(with_video_size), stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            creationflags=creation, bufsize=0)
+        self._stderr_buffer = bytearray()
+        self._stderr_thread = threading.Thread(
+            target=self._drain_stderr, args=(process,), daemon=True,
+            name="LocalCameraStderr")
+        self._stderr_thread.start()
+        return process
+
+    def _drain_stderr(self, process) -> None:
+        if process.stderr is None:
+            return
+        try:
+            while True:
+                chunk = process.stderr.read(4096)
+                if not chunk:
+                    return
+                with self._stderr_lock:
+                    self._stderr_buffer.extend(chunk)
+                    if len(self._stderr_buffer) > 8192:
+                        del self._stderr_buffer[:-8192]
+        except (OSError, ValueError):
+            return
+
+    def _stderr_text(self) -> str:
+        with self._stderr_lock:
+            data = bytes(self._stderr_buffer)
+        return data.decode("utf-8", "replace")
+
+    @staticmethod
+    def _compact_stderr(stderr: str) -> str:
+        return " ".join((stderr or "").split())[-1200:]
+
+    @classmethod
+    def _classify_error(cls, stderr: str, device: str) -> str:
+        """把 ffmpeg 的 DirectShow 错误映射成用户可执行的处理建议。"""
+        raw = cls._compact_stderr(stderr)
+        low = raw.lower()
+        if "unable to bindtoobject" in low:
+            return ("程序所在目录权限受限，无法访问 DirectShow 摄像头。"
+                    "请把 CamRelay 移到普通目录（例如 D:\\CamRelay）后重试。"
+                    + (f" ffmpeg 原文：{raw}" if raw else ""))
+        if ("could not find video device" in low
+                or "cannot find video device" in low
+                or "no such device" in low):
+            return (f"找不到摄像头设备「{device}」，请刷新设备列表并重新选择。"
+                    + (f" ffmpeg 原文：{raw}" if raw else ""))
+        if ("device already in use" in low or "being used" in low
+                or "could not run graph" in low):
+            holder = ""
+            try:
+                holder = camwho.describe()
+            except Exception:
+                pass
+            if holder and holder.startswith("被"):
+                return f"摄像头被其他程序占用：{holder}"
+            return ("ffmpeg 无法打开摄像头，可能被其他程序占用；"
+                    "当前未能确认占用者，请关闭相机/会议软件后重试。"
+                    + (f" ffmpeg 原文：{raw}" if raw else ""))
+        if "access is denied" in low or "permission denied" in low:
+            return ("程序没有访问摄像头的权限，请检查 Windows 摄像头权限，"
+                    "并把程序移到普通目录后重试。"
+                    + (f" ffmpeg 原文：{raw}" if raw else ""))
+        return ("摄像头采集进程异常退出，请刷新设备后重试。"
+                + (f" ffmpeg 原文：{raw}" if raw else ""))
+
+    @staticmethod
+    def _can_retry_without_size(stderr: str) -> bool:
+        low = (stderr or "").lower()
+        # 设备不存在、权限受限、真实占用与分辨率协商无关，不做无意义的第二次启动。
+        blockers = ("could not find video device", "cannot find video device",
+                    "no such device", "unable to bindtoobject",
+                    "device already in use", "being used", "access is denied",
+                    "permission denied", "could not run graph")
+        return not any(item in low for item in blockers)
+
+    def _probe_out_size(self) -> tuple[int, int]:
+        """探测摄像头默认输出分辨率，算等比缩放后的目标尺寸。
+
+        为什么不能写死 960x540：USB 摄像头默认多半是 4:3（实测这台是
+        640x480）。若把画面 pad 成 16:9，黑边就被"烤"进像素里；而
+        VideoWidget.paintEvent 本来就会按图片宽高比居中绘制，两层留白
+        叠加就是用户看到的"黑边太多"。所以采集端只做等比缩放、不补边。
+        """
+        from .ffmpeg_util import ffmpeg
+        import subprocess as _sp
+        sw, sh = 640, 480
+        try:
+            r = _sp.run(
+                [ffmpeg(), "-hide_banner", "-loglevel", "error",
+                 "-f", "dshow", "-list_options", "true",
+                 "-i", f"video={self.device}"],
+                capture_output=True, timeout=6,
+                # 漏了这个，探测那一次会弹出一个黑色控制台窗口一闪而过：
+                # 本程序是 GUI 启动（pythonw / windowed exe），任何没有
+                # CREATE_NO_WINDOW 的子进程都会新建控制台。
+                creationflags=getattr(_sp, "CREATE_NO_WINDOW", 0))
+            text = (r.stdout or b"") + (r.stderr or b"")
+            m = re.search(rb"min s=(\d+)x(\d+)", text)
+            if m:
+                sw, sh = int(m.group(1)), int(m.group(2))
+        except Exception:
+            pass
+        scale = min(self.width / sw, self.height / sh, 1.0)
+        w = max(2, int(round(sw * scale)) // 2 * 2)
+        h = max(2, int(round(sh * scale)) // 2 * 2)
+        return w, h
+
+    def start(self):
+        self._stop.clear()
+        self._with_video_size = True
+        self.out_w, self.out_h = self._probe_out_size()
+        try:
+            self.process = self._spawn(True)
+        except OSError as exc:
+            self.on_error(f"摄像头采集启动失败：{exc}")
+            return False
+        # 注意：必须写 target=。漏掉它时 threading 会把可调用对象当成
+        # group 参数，抛 "group argument must be None for now" —— 这是
+        # "一进摄像头就说被占用"的直接原因：异常被上层统一映射成占用提示。
+        self._thread = threading.Thread(target=self._read, daemon=True,
+                                        name="LocalCameraCapture")
+        self._thread.start()
+        return True
+
+    def _finish_process(self, process) -> str:
+        try:
+            process.wait(timeout=1)
+        except Exception:
+            try:
+                process.terminate()
+                process.wait(timeout=1)
+            except Exception:
+                try:
+                    process.kill()
+                except Exception:
+                    pass
+        if self._stderr_thread is not None:
+            self._stderr_thread.join(timeout=1)
+        return self._stderr_text()
+
+    def _read(self):
+        frame_size = self.out_w * self.out_h * 3
+        frames = 0
+        try:
+            while not self._stop.is_set():
+                process = self.process
+                if process is None or process.stdout is None:
+                    return
+                stream = process.stdout
+                chunks = bytearray(frame_size)
+                view = memoryview(chunks)
+                offset = 0
+                while offset < frame_size and not self._stop.is_set():
+                    count = stream.readinto(view[offset:])
+                    if not count:
+                        break
+                    offset += count
+                if offset == frame_size:
+                    arr = np.frombuffer(chunks, dtype=np.uint8).reshape(
+                        self.out_h, self.out_w, 3)
+                    frames += 1
+                    self.on_frame(arr, self.out_w, self.out_h)
+                    continue
+                if self._stop.is_set():
+                    return
+                stderr = self._finish_process(process)
+                if (self._with_video_size and frames == 0
+                        and self._can_retry_without_size(stderr)):
+                    try:
+                        self.process = self._spawn(False)
+                        self._with_video_size = False
+                        continue
+                    except OSError as exc:
+                        stderr = f"{stderr}\n{exc}"
+                self.on_error(self._classify_error(stderr, self.device))
+                return
+        except Exception as exc:  # noqa: BLE001
+            if not self._stop.is_set():
+                self.on_error(f"摄像头采集失败：{exc}")
+
+    def stop(self):
+        self._stop.set()
+        process = self.process
+        if process is not None and process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(timeout=2)
+            except Exception:
+                process.kill()
+        if self._thread is not None and self._thread is not threading.current_thread():
+            self._thread.join(timeout=1)
+        self.process = None
 
 
 # --------------------------------------------------------------------------- #
@@ -315,10 +569,7 @@ class SendPage(QWidget):
             "并点「请求直播」，这台机器就自动开始录制 + 推流。\n"
             "摄像头平时不用开着，也不用常驻录制。")
         g_remote.add(self.chk_remote)
-        self.sp_live_limit = QSpinBox()
-        self.sp_live_limit.setRange(1, 180)
-        self.sp_live_limit.setValue(30)
-        self.sp_live_limit.setSuffix(" 分钟")
+        self.sp_live_limit = NumericField(30, 1, 180, step=1, suffix=" 分钟")
         self.sp_live_limit.setToolTip(
             "被远程触发时自动停止的时间上限，到点自动结束并保留录像。\n"
             "本地手动开始不受此限制。")
@@ -336,7 +587,7 @@ class SendPage(QWidget):
         # --- 右 1：直播到云端 ---
         g_push = Card("直播到云端")
         self.chk_push = QCheckBox("录制同时推流到云端")
-        self.chk_push.setChecked(True)
+        self.chk_push.setChecked(False)
         g_push.add(self.chk_push)
         # 上传码率 = 云端流量的唯一决定因素。MediaMTX 只转发不转码，
         # 推流码率多少，云端就往观看端发多少。
@@ -395,17 +646,12 @@ class SendPage(QWidget):
         rr.setStretch(1, 1)
         rr.setStretch(3, 1)
         rr.setSpacing(8)
-        self.sp_crf = QSpinBox()
-        self.sp_crf.setRange(18, 34)
-        self.sp_crf.setValue(23)
+        self.sp_crf = NumericField(23, 18, 34, step=1)
         self.sp_crf.setToolTip(
             "只影响本地录像体积与画质，不影响云端流量"
             "（流量由「上传码率」决定）。\n"
             "23 约 300-500 MB/小时（720p 实景），画质接近原始。")
-        self.sp_seg = QSpinBox()
-        self.sp_seg.setRange(1, 360)
-        self.sp_seg.setValue(60)
-        self.sp_seg.setSuffix(" 分钟")
+        self.sp_seg = NumericField(60, 1, 360, step=1, suffix=" 分钟")
         rr2 = g_rec.row(QLabel("画质 CRF"), self.sp_crf, QLabel("分段"),
                         self.sp_seg)
         rr2.setStretch(1, 1)
@@ -609,6 +855,8 @@ class SendPage(QWidget):
         code = new_camcode()
         self.ed_cam.setText(code)
         self._copy_cam()
+        if self.chk_remote.isChecked():
+            self.start_remote_watch()
 
     def _copy_cam(self) -> None:
         code = self.ed_cam.text().strip()
@@ -1085,24 +1333,55 @@ class SendPage(QWidget):
             push = bool(cmd.get("push", True))
             self._append_log(f"[remote] 收到开播请求：{minutes} 分钟，"
                              f"{'含推流' if push else '仅本地录制'}")
-            if self.recorder is not None:
-                self._append_log("[remote] 已经在录制，忽略这次开播请求")
-                self._ack("live", "已在录制", cmd_id)
-                return
-            self._remote_session = True
-            self._remote_deadline = time.time() + minutes * 60
-            self.start(auto=True, force_push=push)
-            if self.recorder is not None:
-                self._ack("starting", f"{minutes}分钟", cmd_id)
+            recorder = self.recorder
+            if recorder is None:
+                self._remote_session = True
+                self._remote_deadline = time.time() + minutes * 60
+                self.start(auto=True, force_push=push)
+                recorder = self.recorder
+                if recorder is None:
+                    self._remote_session = False
+                    self._ack("error", "启动失败（检查设备与凭证）", cmd_id)
+                    return
                 self._arm_remote_stop(minutes)
-            else:
-                self._remote_session = False
-                self._ack("error", "启动失败（检查设备与凭证）", cmd_id)
+            elif push and not bool(getattr(recorder, "push_enabled", False)):
+                try:
+                    changed = recorder.set_push(True)
+                    if changed is False:
+                        self._ack("error", "录制继续，推流启动失败（凭证或推流配置无效）", cmd_id)
+                        return
+                except Exception as exc:  # noqa: BLE001
+                    self._append_log(f"[remote] 开启推流失败：{exc}")
+                    self._ack("error", f"录制继续，推流启动失败：{exc}", cmd_id)
+                    return
+            push_state = bool(getattr(recorder, "push_enabled", False))
+            detail = f"录制中；推流{'已开启' if push_state else '未开启'}"
+            self._ack("live", detail, cmd_id)
         elif action == "stop":
-            self._append_log("[remote] 收到停止请求")
-            if self.recorder is not None:
-                self.stop()
-            self._ack("stopped", "已按请求停止", cmd_id)
+            stop_record = bool(cmd.get("stop_record", True))
+            stop_push = bool(cmd.get("stop_push", True))
+            self._append_log(
+                f"[remote] 收到停止请求：录制={'停' if stop_record else '留'}，"
+                f"推流={'停' if stop_push else '留'}")
+            recorder = self.recorder
+            if recorder is not None:
+                if stop_record:
+                    self.stop()
+                elif stop_push:
+                    try:
+                        changed = recorder.set_push(False)
+                        if changed is False:
+                            self._ack("error", "推流停止失败", cmd_id)
+                            return
+                    except Exception as exc:  # noqa: BLE001
+                        self._ack("error", f"推流停止失败：{exc}", cmd_id)
+                        return
+            running = self.recorder is not None
+            push_state = bool(getattr(self.recorder, "push_enabled", False)) \
+                if running else False
+            self._ack("live" if running else "stopped",
+                      f"录制{'中' if running else '已停止'}；推流"
+                      f"{'已开启' if push_state else '未开启'}", cmd_id)
 
     def _ack(self, stage: str, detail: str, cmd_id: str) -> None:
         cred = self.app.cfg.cred()
@@ -1169,6 +1448,8 @@ class ViewPage(QWidget):
     stats_signal = pyqtSignal(int, object)
     state_signal = pyqtSignal(int, str, str)
     player_start_done = pyqtSignal(int, str)
+    local_frame_signal = pyqtSignal(int, object, int, int)
+    local_state_signal = pyqtSignal(int, str)
     remote_result = pyqtSignal(object, str, int)
     remote_state = pyqtSignal(object)
 
@@ -1178,6 +1459,8 @@ class ViewPage(QWidget):
         self.player: Player | None = None
         self._player_generation = 0
         self._player_lock = threading.Lock()
+        self._local_generation = 0
+        self._local_capture = None
         self._auto_played = False
         self._build()
         self.log_signal.connect(self._append_log)
@@ -1185,6 +1468,8 @@ class ViewPage(QWidget):
         self.stats_signal.connect(self._on_stats)
         self.state_signal.connect(self._apply_player_state)
         self.player_start_done.connect(self._on_player_start_done)
+        self.local_frame_signal.connect(self._on_local_frame)
+        self.local_state_signal.connect(self._on_local_state)
         self.remote_result.connect(self._on_wake_result)
         self.remote_state.connect(self._apply_remote_state)
 
@@ -1217,12 +1502,53 @@ class ViewPage(QWidget):
         statebar.body.addLayout(sl)
         left.addWidget(statebar)
 
+        view_controls = QHBoxLayout()
+        self.btn_live_view = QPushButton("直播")
+        self.btn_live_view.setCheckable(True)
+        self.btn_live_view.setChecked(True)
+        self.btn_local_view = QPushButton("本机摄像头")
+        self.btn_local_view.setCheckable(True)
+        self.cb_local_camera = QComboBox()
+        self.cb_local_camera.setMinimumWidth(180)
+        self.cb_local_camera.setToolTip("选择这台电脑用于实时预览的摄像头")
+        self.btn_refresh_camera = QPushButton("刷新设备")
+        self.btn_refresh_camera.setObjectName("compact")
+        self.btn_refresh_camera.clicked.connect(self._refresh_local_cameras)
+        self.btn_camera_toggle = QPushButton("开启摄像头")
+        self.btn_camera_toggle.setObjectName("primary")
+        self.btn_camera_toggle.clicked.connect(self._toggle_local_camera)
+        self.btn_fold_settings = QPushButton("收起设置")
+        self.btn_fold_settings.setCheckable(True)
+        self.btn_live_view.clicked.connect(lambda: self._set_view_mode(0))
+        self.btn_local_view.clicked.connect(lambda: self._set_view_mode(1))
+        view_controls.addWidget(self.btn_live_view)
+        view_controls.addWidget(self.btn_local_view)
+        view_controls.addWidget(self.cb_local_camera)
+        view_controls.addWidget(self.btn_refresh_camera)
+        view_controls.addWidget(self.btn_camera_toggle)
+        view_controls.addStretch(1)
+        view_controls.addWidget(self.btn_fold_settings)
+        left.addLayout(view_controls)
+
         self.video = VideoWidget()
-        left.addWidget(self.video, 1)
+        self.local_video = VideoWidget()
+        self.local_video.clear("未检测到摄像头")
+        self.btn_video_fullscreen = QPushButton("全屏")
+        self.btn_video_fullscreen.setObjectName("compact")
+        self.btn_video_fullscreen.setToolTip("全屏显示当前视频，按 Esc 退出")
+        self.btn_video_fullscreen.clicked.connect(
+            lambda: self.video_stack.currentWidget().show_fullscreen())
+        view_controls.addWidget(self.btn_video_fullscreen)
+        self.video_stack = QStackedWidget()
+        self.video_stack.addWidget(self.video)
+        self.video_stack.addWidget(self.local_video)
+        left.addWidget(self.video_stack, 1)
         outer.addLayout(left, 1)
 
         side = QWidget()
-        side.setFixedWidth(292)
+        self.side = side
+        side.setMinimumWidth(240)
+        side.setMaximumWidth(420)
         sv = QVBoxLayout(side)
         sv.setContentsMargins(0, 0, 0, 0)
         sv.setSpacing(12)
@@ -1261,7 +1587,7 @@ class ViewPage(QWidget):
         self.btn_stop = QPushButton("停止")
         self.btn_stop.setMinimumHeight(34)
         self.btn_stop.setEnabled(False)
-        self.btn_stop.clicked.connect(self.stop)
+        self.btn_stop.clicked.connect(self.stop_current)
         rb = g_conn.row(self.btn_play, self.btn_stop)
         rb.setStretch(0, 1)
         rb.setStretch(1, 1)
@@ -1277,12 +1603,13 @@ class ViewPage(QWidget):
             "到达时长上限会自动停止。")
         self.btn_wake.clicked.connect(self.request_live)
         g_wake.add(self.btn_wake)
-        self.sp_wake_min = QSpinBox()
-        self.sp_wake_min.setRange(1, 180)
-        self.sp_wake_min.setValue(30)
-        self.sp_wake_min.setSuffix(" 分钟")
+        self.sp_wake_min = NumericField(30, 1, 180, step=1, suffix=" 分钟")
         rw1 = g_wake.row(QLabel("开播时长"), self.sp_wake_min)
         rw1.setStretch(1, 1)
+        self.stop_mode = QComboBox()
+        self.stop_mode.addItems(["停止推流（继续录制）", "停止录制和推流"])
+        self.stop_mode.setToolTip("选择远端需要停止的内容")
+        g_wake.add(self.stop_mode)
         self.btn_wake_stop = QPushButton("请求停止")
         self.btn_wake_stop.setMinimumHeight(30)
         self.btn_wake_stop.clicked.connect(self.request_stop)
@@ -1292,14 +1619,112 @@ class ViewPage(QWidget):
         self.lb_remote.setWordWrap(True)
         g_wake.add(self.lb_remote)
         sv.addWidget(g_wake)
+        self.btn_fold_settings.clicked.connect(self._toggle_settings)
         sv.addStretch(1)
         outer.addWidget(side)
+        self._set_settings_folded(bool(self.app.cfg.extra.get("view_settings_folded", False)))
 
         # 对方状态轮询（只在用户点过唤醒后才开，省请求）
         self._remote_poll = QTimer(self)
         self._remote_poll.timeout.connect(self._refresh_remote_state)
 
     # ------------------------------------------------------------------ #
+    def _set_view_mode(self, index: int, autoplay: bool = True) -> None:
+        self.video_stack.setCurrentIndex(index)
+        self.btn_live_view.setChecked(index == 0)
+        self.btn_local_view.setChecked(index == 1)
+        if index == 0:
+            self.stop_local()
+        elif self.player is not None:
+            self.stop()
+        if index == 1:
+            self._refresh_local_cameras()
+
+    def stop_current(self) -> None:
+        if self.video_stack.currentIndex() == 1:
+            self.stop_local()
+        else:
+            self.stop()
+
+    def stop_local(self) -> None:
+        capture, self._local_capture = self._local_capture, None
+        if capture is not None:
+            threading.Thread(target=capture.stop, daemon=True,
+                             name="LocalCameraStop").start()
+        self.btn_camera_toggle.setText("开启摄像头")
+        self.btn_camera_toggle.setObjectName("primary")
+        self.btn_camera_toggle.style().unpolish(self.btn_camera_toggle)
+        self.btn_camera_toggle.style().polish(self.btn_camera_toggle)
+        self.local_video.clear("本机摄像头已关闭")
+
+    def _refresh_local_cameras(self) -> None:
+        send_page = getattr(self.app, "send_page", None)
+        if send_page is not None:
+            send_page.scan_devices()
+        QTimer.singleShot(1200, self._copy_local_camera_list)
+
+    def _copy_local_camera_list(self) -> None:
+        send_page = getattr(self.app, "send_page", None)
+        source = getattr(send_page, "cb_video", None)
+        values = [source.itemText(i) for i in range(source.count())] if source else []
+        current = self.cb_local_camera.currentText()
+        self.cb_local_camera.blockSignals(True)
+        self.cb_local_camera.clear()
+        self.cb_local_camera.addItems(values)
+        if current and self.cb_local_camera.findText(current) >= 0:
+            self.cb_local_camera.setCurrentText(current)
+        self.cb_local_camera.blockSignals(False)
+        if not values:
+            self.local_video.clear("未检测到摄像头")
+
+    def _toggle_local_camera(self) -> None:
+        if self._local_capture is not None:
+            self.stop_local()
+            return
+        self._set_view_mode(1)
+        device = self.cb_local_camera.currentText().strip()
+        if not device:
+            self.local_video.clear("未检测到摄像头，请刷新设备")
+            self._copy_local_camera_list()
+            return
+        capture = LocalCameraCapture(
+            device,
+            lambda arr, w, h: self.local_frame_signal.emit(0, arr, w, h),
+            lambda text: self.local_state_signal.emit(0, text))
+        self._local_capture = capture
+        self.local_video.clear(f"正在打开摄像头：{device}")
+        self.btn_camera_toggle.setText("关闭摄像头")
+        self.btn_camera_toggle.setObjectName("danger")
+        self.btn_camera_toggle.style().unpolish(self.btn_camera_toggle)
+        self.btn_camera_toggle.style().polish(self.btn_camera_toggle)
+        threading.Thread(target=capture.start, daemon=True,
+                         name="LocalCameraStart").start()
+
+    def _set_settings_folded(self, folded: bool) -> None:
+        self.side.setVisible(not folded)
+        self.btn_fold_settings.setChecked(folded)
+        self.btn_fold_settings.setText("展开设置" if folded else "收起设置")
+        self.app.cfg.extra["view_settings_folded"] = folded
+        save_config(self.app.cfg)
+
+    def _toggle_settings(self, folded: bool) -> None:
+        self._set_settings_folded(folded)
+
+    def _on_local_frame(self, generation: int, arr: np.ndarray,
+                        w: int, h: int) -> None:
+        if generation == self._local_generation:
+            self.local_video.set_frame(arr, w, h)
+
+    def _on_local_state(self, generation: int, message: str) -> None:
+        if generation == self._local_generation and message:
+            if "退出" in message or "失败" in message:
+                self._local_capture = None
+                self.btn_camera_toggle.setText("开启摄像头")
+                self.local_video.clear(message)
+            self.lb_state.setText(f"本机摄像头：{message}")
+            col = theme.color("success.fg") if "正在" in message else theme.color("fg.muted")
+            self.lb_state.setStyleSheet(f"color:{col}")
+
     def set_busy(self, busy: bool) -> None:
         self.btn_play.setEnabled(not busy)
         self.btn_stop.setEnabled(busy)
@@ -1433,9 +1858,12 @@ class ViewPage(QWidget):
         code = self.ed_cam.text().strip()
         if cred is None or not is_valid_camcode(code):
             return
-        self._append_log(f"[remote] 请求 {code} 停止")
+        stop_record = self.stop_mode.currentIndex() == 1
+        stop_push = True
+        self._append_log(f"[remote] 请求 {code} {'停止录制和推流' if stop_record else '停止推流（继续录制）'}")
         threading.Thread(
-            target=lambda: ControlClient(cred).stop_remote(code),
+            target=lambda: ControlClient(cred).stop_remote(
+                code, stop_record=stop_record, stop_push=stop_push),
             daemon=True).start()
         QTimer.singleShot(1200, self._refresh_remote_state)
 
@@ -1608,6 +2036,11 @@ class LibraryPage(QWidget):
         self.btn_stop = QPushButton("停止")
         self.btn_stop.clicked.connect(self.stop)
         ctrl.addWidget(self.btn_stop)
+        self.btn_fullscreen = QPushButton("全屏")
+        self.btn_fullscreen.setObjectName("compact")
+        self.btn_fullscreen.setToolTip("全屏显示回放，按 Esc 退出")
+        self.btn_fullscreen.clicked.connect(self.video.show_fullscreen)
+        ctrl.addWidget(self.btn_fullscreen)
         self.lb_info = QLabel("")
         self.lb_info.setObjectName("subtle")
         ctrl.addWidget(self.lb_info, 1)
@@ -1627,7 +2060,7 @@ class LibraryPage(QWidget):
             self.lb_info.setText("目录不存在")
             return
         st = Storage(d)
-        segs = st.scan()
+        segs = [s for s in st.scan() if Path(s.path).suffix.lower() == ".mp4"]
         for s in segs:
             mb = s.size / 1048576
             dur = s.duration or probe_duration(Path(s.path))
@@ -1659,7 +2092,8 @@ class LibraryPage(QWidget):
                 self.frame_signal.emit(gen, a, w, h),
             on_state=lambda st, m, gen=generation:
                 self.info_signal.emit(gen, m),
-            max_width=1280, max_height=720, audio=True, jitter=False)
+            max_width=1280, max_height=720, audio=True, jitter=False,
+            auto_reconnect=False)
         self.player = player
         threading.Thread(
             target=self._start_playback_worker,
@@ -1802,7 +2236,8 @@ class MainWindow(QMainWindow):
 
         sidebar = QFrame()
         sidebar.setObjectName("sidebar")
-        sidebar.setFixedWidth(184)
+        sidebar.setMinimumWidth(160)
+        sidebar.setMaximumWidth(280)
         sl = QVBoxLayout(sidebar)
         sl.setContentsMargins(10, 14, 10, 12)
         sl.setSpacing(3)
@@ -2161,6 +2596,10 @@ class MainWindow(QMainWindow):
             self._scheduler.stop()
         try:
             self.send_page.stop_remote_watch("")
+        except Exception:
+            pass
+        try:
+            self.view_page.stop_local()
         except Exception:
             pass
         for page in (self.send_page, self.view_page, self.lib_page, self.room_page):

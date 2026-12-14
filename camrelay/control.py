@@ -35,10 +35,19 @@ class ControlState:
     since: float = 0.0
     pending: bool = False
     online: bool = False
+    # 发送端当前是否在推流（由 ack 的 push 字段带回）。False + 录制中 = 仅录制。
+    push: bool = False
 
     @property
     def is_live(self) -> bool:
         return self.phase in ("live", "starting", "dispatching")
+
+    @property
+    def push_label(self) -> str:
+        """给界面显示的一句话：推流中 / 仅录制。"""
+        if self.phase not in ("live", "starting", "dispatching"):
+            return ""
+        return "推流中" if self.push else "仅录制"
 
     def describe(self) -> str:
         m = {
@@ -52,6 +61,11 @@ class ControlState:
         }.get(self.phase, self.phase or "未知")
         if self.detail and self.phase in ("error", "live"):
             m += f"（{self.detail}）"
+        elif self.phase == "live":
+            # 发送端没给 detail 时，至少把推流状态说清楚（推流中 / 仅录制）
+            label = self.push_label
+            if label:
+                m += f"（{label}）"
         return m
 
 
@@ -116,9 +130,18 @@ class ControlClient:
                                "duration_min": duration_min,
                                "push": push})
 
-    def stop_remote(self, camcode: str) -> Optional[dict]:
+    def stop_remote(self, camcode: str, stop_record: bool = True,
+                    stop_push: bool = True) -> Optional[dict]:
+        """请求远端停止。
+
+        * ``stop_push=True, stop_record=False`` —— 只关推流，录制继续；
+        * ``stop_record=True`` —— 全停（推流随之停止）；
+        * 两参数都有默认值，旧调用 ``stop_remote(code)`` 语义不变（全停）。
+        """
         return self._req("/api/v1/stop", role="view",
-                         data={"camcode": self._cam(camcode)})
+                         data={"camcode": self._cam(camcode),
+                               "stop_record": bool(stop_record),
+                               "stop_push": bool(stop_push)})
 
     # --- 发送端 -------------------------------------------------------- #
     def poll(self, camcode: str, wait: float = 20.0) -> Optional[dict]:
@@ -128,10 +151,14 @@ class ControlClient:
             role="pub", timeout=wait + 12.0, retries=0)
 
     def ack(self, camcode: str, stage: str, detail: str = "",
-            cmd_id: str = "") -> Optional[dict]:
-        return self._req("/api/v1/ack", role="pub",
-                         data={"camcode": self._cam(camcode), "stage": stage,
-                               "detail": detail, "cmd_id": cmd_id})
+            cmd_id: str = "", push: bool | None = None) -> Optional[dict]:
+        """回报状态。``push`` 带上发送端当前是否在推流，供观看端显示
+        「推流中 / 仅录制」；None 表示本次不改变云端记录的值。"""
+        data = {"camcode": self._cam(camcode), "stage": stage,
+                "detail": detail, "cmd_id": cmd_id}
+        if push is not None:
+            data["push"] = bool(push)
+        return self._req("/api/v1/ack", role="pub", data=data)
 
     # --- 双方 ---------------------------------------------------------- #
     def state(self, camcode: str) -> Optional[ControlState]:
@@ -150,6 +177,7 @@ class ControlClient:
             detail=str(st.get("detail") or ""),
             since=float(st.get("since") or 0),
             pending=bool(r.get("pending")),
+            push=bool(st.get("push")),
         )
 
     def reachable(self) -> bool:
